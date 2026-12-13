@@ -406,10 +406,13 @@ pub fn resolve_npi_bridge(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        for name in ["lazy-wave-npi-bridge", "lazy_wave_npi_bridge.py"] {
-            let sibling = dir.join(name);
-            if sibling.is_file() {
-                return Ok(sibling);
+        for cand in [
+            dir.join("lazy-wave-npi-bridge"),
+            dir.join("lazy_wave_npi_bridge.py"),
+            dir.join("npi-bridge").join("lazy_wave_npi_bridge.py"),
+        ] {
+            if cand.is_file() {
+                return Ok(cand);
             }
         }
     }

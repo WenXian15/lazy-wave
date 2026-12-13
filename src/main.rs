@@ -7,6 +7,7 @@ use crossterm::{
 };
 use futures::StreamExt;
 use lazy_wave::{
+    kitty,
     mcp::build_mcp_router,
     modal::handle_modal_key,
     npi::NpiClient,
@@ -69,6 +70,14 @@ struct Cli {
     /// Run only the embedded MCP server without launching the interactive TUI
     #[arg(long)]
     headless: bool,
+
+    /// Force-enable Kitty/Ghostty pixel waveform graphics in the TUI
+    #[arg(long)]
+    kitty: bool,
+
+    /// Disable Kitty/Ghostty pixel waveform graphics (always use Unicode TUI)
+    #[arg(long)]
+    no_kitty: bool,
 }
 
 #[tokio::main]
@@ -101,6 +110,13 @@ async fn main() -> Result<()> {
             .with_context(|| format!("failed to connect Verdi NPI to {}", daidir.display()))?;
         app_state.attach_npi(npi);
     }
+    app_state.kitty_graphics = if cli.no_kitty {
+        false
+    } else if cli.kitty {
+        true
+    } else {
+        kitty::detect_kitty_graphics()
+    };
     let state = Arc::new(RwLock::new(app_state));
 
     let shutdown = CancellationToken::new();
@@ -155,12 +171,38 @@ async fn run_tui(state: Arc<RwLock<AppState>>, shutdown: CancellationToken) -> R
 
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(33));
+    const KITTY_IMG_ID: u32 = 1;
+    let mut last_kitty_key: Option<(u64, ratatui::layout::Rect, u32, u32, usize)> = None;
 
     let res = loop {
         {
             let mut st = state.write().await;
             if let Err(e) = terminal.draw(|f| ui::draw(f, &mut st)) {
                 break Err(e.into());
+            }
+            if let Some((rect, start_sig, rows_per_sig)) = st.kitty_viewport {
+                let (cw, ch) = kitty::query_cell_pixels();
+                let key = (st.revision, rect, cw, ch, start_sig);
+                if last_kitty_key != Some(key) {
+                    let canvas = kitty::render_waveform_canvas(
+                        &mut st,
+                        rect,
+                        cw,
+                        ch,
+                        start_sig,
+                        rows_per_sig,
+                    );
+                    let _ = kitty::write_kitty_image(
+                        &mut io::stdout(),
+                        &canvas,
+                        rect,
+                        KITTY_IMG_ID,
+                    );
+                    last_kitty_key = Some(key);
+                }
+            } else if last_kitty_key.is_some() {
+                let _ = kitty::clear_kitty_image(&mut io::stdout(), KITTY_IMG_ID);
+                last_kitty_key = None;
             }
             if st.should_quit {
                 break Ok(());
@@ -181,7 +223,9 @@ async fn run_tui(state: Arc<RwLock<AppState>>, shutdown: CancellationToken) -> R
                         let mut st = state.write().await;
                         handle_key(&mut st, key);
                     }
-                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Ok(Event::Resize(_, _))) => {
+                        last_kitty_key = None;
+                    }
                     Some(Err(e)) => break Err(e.into()),
                     None => break Ok(()),
                     _ => {}
@@ -190,6 +234,9 @@ async fn run_tui(state: Arc<RwLock<AppState>>, shutdown: CancellationToken) -> R
         }
     };
 
+    if last_kitty_key.is_some() {
+        let _ = kitty::clear_kitty_image(&mut io::stdout(), KITTY_IMG_ID);
+    }
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
@@ -234,9 +281,19 @@ fn handle_key(state: &mut AppState, key: KeyEvent) {
         }
         KeyCode::Char('v') => {
             state.wave_compact = !state.wave_compact;
+            state.kitty_graphics = false;
+            state.bump_revision();
             state.status_message = Some(format!(
                 "Waveform view: {}",
                 if state.wave_compact { "Compact (1-row)" } else { "Crisp (multi-row)" }
+            ));
+        }
+        KeyCode::Char('g') => {
+            state.kitty_graphics = !state.kitty_graphics;
+            state.bump_revision();
+            state.status_message = Some(format!(
+                "Waveform renderer: {}",
+                if state.kitty_graphics { "Kitty/Ghostty Pixel" } else { "Unicode" }
             ));
         }
         KeyCode::Char('+') => {
@@ -248,17 +305,44 @@ fn handle_key(state: &mut AppState, key: KeyEvent) {
         KeyCode::Tab => {
             state.focus = state.focus.next();
         }
-        KeyCode::Char(d @ ('0' | '1' | '2' | '3' | '4' | '5')) => {
+        KeyCode::Char(d @ ('0' | '1' | '2' | '3' | '4' | '5' | '6')) => {
             if let Some(p) = FocusPanel::from_digit(d) {
                 state.focus = p;
             }
         }
         KeyCode::Char('[') => switch_subtab(state, false),
         KeyCode::Char(']') => switch_subtab(state, true),
-        KeyCode::Char('h') | KeyCode::Left => state.scrub_time(-1),
-        KeyCode::Char('l') | KeyCode::Right => state.scrub_time(1),
+        KeyCode::Char('h') | KeyCode::Left => {
+            if state.focus == FocusPanel::Hierarchy {
+                if state.hierarchy_tab == 0 {
+                    state.collapse_or_jump_parent_scope();
+                } else if state.hierarchy_tab == 1 {
+                    state.hierarchy_tab = 0;
+                } else {
+                    state.scrub_time(-1);
+                }
+            } else {
+                state.scrub_time(-1);
+            }
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            if state.focus == FocusPanel::Hierarchy && state.hierarchy_tab == 0 {
+                if !state.expand_selected_scope()
+                    && state
+                        .visible_scope_at(state.selected_scope_idx)
+                        .is_some_and(|s| s.signal_count > 0)
+                {
+                    state.refresh_scope_signals();
+                    state.hierarchy_tab = 1;
+                }
+            } else {
+                state.scrub_time(1);
+            }
+        }
         KeyCode::Char('H') => jump_edge(state, TransitionDir::Prev),
         KeyCode::Char('L') => jump_edge(state, TransitionDir::Next),
+        KeyCode::Char('n') => step_trigger(state, true),
+        KeyCode::Char('N') => step_trigger(state, false),
         KeyCode::Char('z') => state.zoom(true),
         KeyCode::Char('Z') => state.zoom(false),
         KeyCode::Char('r') => {
@@ -288,8 +372,31 @@ fn handle_key(state: &mut AppState, key: KeyEvent) {
                 error: None,
             };
         }
+        KeyCode::Char('f') if state.focus == FocusPanel::Hierarchy => {
+            state.modal = ModalState::ScopeFilter {
+                query: state.scope_filter.clone(),
+                mode: state.scope_filter_mode,
+            };
+        }
+        KeyCode::Char('c')
+            if state.focus == FocusPanel::Hierarchy && !state.scope_filter.is_empty() =>
+        {
+            state.set_scope_filter(String::new(), state.scope_filter_mode);
+            state.status_message = Some("Cleared hierarchy filter".to_string());
+        }
+        KeyCode::Char('u') if state.focus == FocusPanel::Hierarchy => {
+            let hidden = state.toggle_hide_uvm_scopes();
+            state.status_message = Some(if hidden {
+                "Hidden UVM/pkg scopes ('u' to show all)".to_string()
+            } else {
+                "Showing all scopes (incl. UVM/pkg)".to_string()
+            });
+        }
         KeyCode::Char('j') | KeyCode::Down => move_selection(state, 1),
         KeyCode::Char('k') | KeyCode::Up => move_selection(state, -1),
+        KeyCode::Char('J') | KeyCode::PageDown => state.scroll_bottom_pane(5),
+        KeyCode::Char('K') | KeyCode::PageUp => state.scroll_bottom_pane(-5),
+        KeyCode::Home => state.reset_bottom_scroll(),
         KeyCode::Enter => handle_enter(state),
         KeyCode::Char(' ') => handle_space(state),
         KeyCode::Char('d') => handle_delete(state),
@@ -334,13 +441,16 @@ fn move_selection(state: &mut AppState, delta: isize) {
             let len = state.watched.len();
             step(&mut state.selected_signal_idx, len);
             state.rtl_focus = None;
+            state.rtl_scroll_offset = 0;
             state.bump_revision();
+        }
+        FocusPanel::BottomPane => {
+            state.scroll_bottom_pane(delta);
         }
         FocusPanel::Hierarchy => match state.hierarchy_tab {
             0 => {
-                let len = state.scopes.len();
+                let len = state.visible_scope_count();
                 step(&mut state.selected_scope_idx, len);
-                state.refresh_scope_signals();
             }
             1 => {
                 let len = state.scope_signals.len();
@@ -376,6 +486,17 @@ fn move_selection(state: &mut AppState, delta: isize) {
     }
 }
 
+fn step_trigger(state: &mut AppState, forward: bool) {
+    if let Some((expr, cur, total, t)) = state.step_trigger_match(forward) {
+        state.status_message = Some(format!(
+            "'{expr}': match {cur}/{total} @ {}",
+            state.wave.format_time(t)
+        ));
+    } else {
+        state.status_message = Some("No saved value/condition search (press ':' to search)".to_string());
+    }
+}
+
 fn jump_edge(state: &mut AppState, dir: TransitionDir) {
     let Some(sig) = state.selected_signal().cloned() else {
         return;
@@ -406,8 +527,15 @@ fn handle_enter(state: &mut AppState) {
     match state.focus {
         FocusPanel::Hierarchy => match state.hierarchy_tab {
             0 => {
-                state.refresh_scope_signals();
-                state.hierarchy_tab = 1;
+                let is_container_only = state
+                    .visible_scope_at(state.selected_scope_idx)
+                    .is_some_and(|s| s.signal_count == 0 && s.child_scope_count > 0);
+                if is_container_only && state.scope_filter.trim().is_empty() {
+                    state.toggle_selected_scope_expand();
+                } else {
+                    state.refresh_scope_signals();
+                    state.hierarchy_tab = 1;
+                }
             }
             1 => handle_space(state),
             _ => {
@@ -427,11 +555,9 @@ fn handle_enter(state: &mut AppState) {
                 }
             }
             _ => {
-                if let Some(tr) = state.triggers.get(state.selected_trigger_idx).cloned()
-                    && let Some(&(t, _)) = tr.matches.first()
-                {
-                    state.jump_time(t, None);
-                    state.status_message = Some(format!("Jumped to trigger match @ {}", state.wave.format_time(t)));
+                if state.selected_trigger_idx < state.triggers.len() {
+                    state.active_trigger_idx = Some(state.selected_trigger_idx);
+                    step_trigger(state, true);
                 }
             }
         },
@@ -444,6 +570,9 @@ fn handle_enter(state: &mut AppState) {
 
 fn handle_space(state: &mut AppState) {
     match state.focus {
+        FocusPanel::Hierarchy if state.hierarchy_tab == 0 => {
+            state.toggle_selected_scope_expand();
+        }
         FocusPanel::Hierarchy if state.hierarchy_tab == 1 => {
             if let Some(sig) = state.scope_signals.get(state.selected_scope_sig_idx).cloned() {
                 match state.add_watched_signal(&sig.full_path, None, false) {

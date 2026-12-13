@@ -859,6 +859,29 @@ async fn web_canvas_ui_and_live_action_sync() {
     );
     assert!(snap["rtl"]["file"].as_str().unwrap().contains("axi_fifo_bug.sv"));
 
+    // 4. Verify /api/log full log & errors-only endpoints
+    let log_all: Value = client
+        .get(format!("{base}/api/log?mode=all"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(log_all["ok"], true);
+    assert!(log_all["total_lines"].as_u64().unwrap() >= 8);
+    assert_eq!(log_all["lines"].as_array().unwrap().len(), log_all["total_lines"].as_u64().unwrap() as usize);
+
+    let log_errs: Value = client
+        .get(format!("{base}/api/log?mode=errors"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(log_errs["lines"].as_array().unwrap().len() >= 3);
+
     cancel.cancel();
     let _ = server.await;
 }
@@ -1084,5 +1107,637 @@ b1000 %
 
     cancel.cancel();
     let _ = server.await;
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn kitty_pixel_waveform_renders_and_encodes_protocol() {
+    use lazy_wave::kitty;
+    use ratatui::layout::Rect;
+
+    let wave = WaveEngine::open(example_path("axi_fifo_bug.vcd")).unwrap();
+    let rtl = RtlIndex::load_dir(example_path(""));
+    let simlog = SimLog::load_file(example_path("sim.log")).unwrap();
+    let mut state = AppState::new(
+        wave,
+        rtl,
+        simlog,
+        example_path("axi_fifo_bug.vcd"),
+        Some(example_path("")),
+        Some(example_path("sim.log")),
+        "127.0.0.1:8081".to_string(),
+        None,
+    );
+    state.kitty_graphics = true;
+    state.add_watched_signal("wdata", Some(Radix::Hex), true).unwrap();
+    state.jump_time(1420, Some(200));
+    state.add_annotation(
+        1420,
+        Some("tb.u_dut.u_fifo.wdata".to_string()),
+        "stall".to_string(),
+    );
+
+    // Draw once through Ratatui to confirm kitty_viewport is populated
+    let backend = TestBackend::new(130, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::draw(f, &mut state)).unwrap();
+    let (rect, start_sig, rows_per_sig) = state
+        .kitty_viewport
+        .expect("kitty_viewport should be populated when kitty_graphics=true");
+    assert!(rect.width > 20 && rect.height > 6);
+
+    let canvas = kitty::render_waveform_canvas(&mut state, rect, 9, 18, start_sig, rows_per_sig);
+    assert_eq!(canvas.data.len(), (canvas.width * canvas.height * 3) as usize);
+    // Verify non-background pixels were actually drawn (traces, ruler, cursor)
+    assert!(canvas.data.chunks_exact(3).any(|px| px != [11, 15, 23]));
+
+    let seq = kitty::encode_kitty_sequence(&canvas, Rect::new(30, 2, 40, 14), 1);
+    assert!(seq.contains("\x1b_Ga=T,f=24,"));
+    assert!(seq.contains(",i=1,q=2,C=1,m="));
+    assert!(seq.ends_with("\x1b[u"));
+}
+
+#[test]
+fn tui_hierarchy_filter_by_instance_and_module() {
+    use lazy_wave::state::ScopeFilterMode;
+
+    let wave = WaveEngine::open(example_path("axi_fifo_bug.vcd")).unwrap();
+    let mut state = AppState::new(
+        wave,
+        RtlIndex::empty(),
+        SimLog::empty(),
+        example_path("axi_fifo_bug.vcd"),
+        None,
+        None,
+        "127.0.0.1:8081".to_string(),
+        None,
+    );
+    state.focus = FocusPanel::Hierarchy;
+    assert_eq!(state.visible_scopes().len(), 3);
+
+    // Filter by instance name
+    state.set_scope_filter("u_fifo".to_string(), ScopeFilterMode::Instance);
+    let vis = state.visible_scopes();
+    assert_eq!(vis.len(), 1);
+    assert_eq!(vis[0].full_path, "tb.u_dut.u_fifo");
+    assert!(!state.scope_signals.is_empty());
+
+    // Render [2] with active filter badge and full path
+    let backend = TestBackend::new(130, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::draw(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..34 {
+        for x in 0..130 {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("Inst:\"u_fifo\" 1/3"));
+    assert!(screen.contains("tb.u_dut.u_fifo (12 sig)"));
+
+    // Clear filter restores full hierarchy
+    state.set_scope_filter(String::new(), ScopeFilterMode::All);
+    assert_eq!(state.visible_scopes().len(), 3);
+
+    // Multi-occurrence value search stepping (n / N)
+    let matches = state.wave.find_condition("clk == 1", None, None, 200).unwrap();
+    assert!(matches.len() > 10);
+    state.triggers.push(lazy_wave::state::TriggerEntry {
+        expr: "clk == 1".to_string(),
+        matches: matches.iter().map(|m| (m.start_time, m.end_time)).collect(),
+    });
+    state.active_trigger_idx = Some(0);
+    state.jump_time(0, None);
+    let (_, idx1, _, t1) = state.step_trigger_match(true).unwrap();
+    let (_, idx2, _, t2) = state.step_trigger_match(true).unwrap();
+    let (_, idx_back, _, t_back) = state.step_trigger_match(false).unwrap();
+    assert_eq!(idx1, 1);
+    assert_eq!(idx2, 2);
+    assert!(t2 > t1);
+    assert_eq!(idx_back, 1);
+    assert_eq!(t_back, t1);
+}
+
+#[test]
+fn startup_loads_zero_signals_and_renders_empty_hint() {
+    let wave = WaveEngine::open(example_path("axi_fifo_bug.vcd")).unwrap();
+    let mut state = AppState::new(
+        wave,
+        RtlIndex::empty(),
+        SimLog::empty(),
+        example_path("axi_fifo_bug.vcd"),
+        None,
+        None,
+        "127.0.0.1:8081".to_string(),
+        None,
+    );
+    assert!(state.watched.is_empty(), "watchlist should start empty");
+    assert_eq!(
+        state.wave.loaded_signal_count(),
+        0,
+        "zero signals should be loaded at startup"
+    );
+    assert_eq!(state.focus, FocusPanel::Hierarchy);
+
+    // Even with kitty_graphics enabled, empty watchlist renders helpful guidance & no kitty blit
+    state.kitty_graphics = true;
+    let backend = TestBackend::new(130, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::draw(f, &mut state)).unwrap();
+    assert!(state.kitty_viewport.is_none());
+
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..34 {
+        for x in 0..130 {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("No signals watched (0 loaded"),
+        "expected empty startup hint in:\n{screen}"
+    );
+}
+
+#[test]
+fn value_and_condition_match_prefers_selected_handles_shorthands_and_wide_buses() {
+    use std::fs;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "lazy_wave_match_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let vcd_path = tmp_dir.join("match_cases.vcd");
+
+    let wide_hi = format!("1{}", "0".repeat(247)) + "10101011"; // 256-bit: bit 255 = 1, low byte = 0xAB
+    let wide_zero = "0".repeat(256);
+
+    let vcd = format!(
+        r#"$timescale 1ns $end
+$scope module tb $end
+  $var wire 1 ! clk $end
+  $scope module u_ch0 $end
+    $scope module u_fifo $end
+      $var wire 4 " wr_ptr [3:0] $end
+    $upscope $end
+  $upscope $end
+  $scope module u_ch1 $end
+    $scope module u_fifo $end
+      $var wire 4 # wr_ptr [3:0] $end
+      $var wire 256 $ wide_bus [255:0] $end
+      $var wire 8 % data [7:0] $end
+    $upscope $end
+  $upscope $end
+$upscope $end
+$enddefinitions $end
+$dumpvars
+0!
+b0000 "
+b0000 #
+b{wide_zero} $
+b00000000 %
+$end
+#10
+1!
+b0101 "
+b0010 #
+#20
+0!
+b0000 "
+b0101 #
+#30
+1!
+b1001 #
+b{wide_hi} $
+bxxxxxxxx %
+#40
+0!
+b0001 #
+bzzzzzzzz %
+#50
+1!
+b0101 #
+b00110011 %
+"#
+    );
+    fs::write(&vcd_path, vcd).unwrap();
+
+    let wave = WaveEngine::open(&vcd_path).unwrap();
+    let mut state = AppState::new(
+        wave,
+        RtlIndex::empty(),
+        SimLog::empty(),
+        vcd_path.clone(),
+        None,
+        None,
+        "127.0.0.1:8081".to_string(),
+        None,
+    );
+
+    // Watch both instances' wr_ptr and select u_ch1's wr_ptr
+    state
+        .add_watched_signal("tb.u_ch0.u_fifo.wr_ptr", Some(Radix::Hex), false)
+        .unwrap();
+    state
+        .add_watched_signal("tb.u_ch1.u_fifo.wr_ptr", Some(Radix::Hex), false)
+        .unwrap();
+    state.selected_signal_idx = 1; // tb.u_ch1.u_fifo.wr_ptr
+
+    // 1. Single `=` resolves to selected u_ch1.wr_ptr (T=20 and T=50), NOT u_ch0 (T=10)!
+    state.jump_time(0, None);
+    let out = state.execute_value_or_condition_search("wr_ptr = 0x5", 50).unwrap();
+    assert_eq!(out.matches.len(), 2);
+    assert_eq!(out.jumped_time, Some(20));
+    assert_eq!(state.cursor_time, 20);
+    assert!(out.matches[0].values.contains_key("tb.u_ch1.u_fifo.wr_ptr"));
+    // Step with n to second occurrence at T=50
+    let (_, idx2, total, t2) = state.step_trigger_match(true).unwrap();
+    assert_eq!((idx2, total, t2), (2, 2, 50));
+
+    // 2. Shorthand `=0x9` and bare `4'h9` target selected u_ch1.wr_ptr (T=30)
+    state.jump_time(0, None);
+    let out_eq = state.execute_value_or_condition_search("=0x9", 50).unwrap();
+    assert_eq!(out_eq.jumped_time, Some(30));
+    state.jump_time(0, None);
+    let out_lit = state.execute_value_or_condition_search("4'h9", 50).unwrap();
+    assert_eq!(out_lit.jumped_time, Some(30));
+
+    // 3. Bit-range display name `wr_ptr[3:0] == 4'h9` and sub-bit slice `wr_ptr[3] == 1`
+    state.jump_time(0, None);
+    let out_range = state
+        .execute_value_or_condition_search("wr_ptr[3:0] == 4'h9", 50)
+        .unwrap();
+    assert_eq!(out_range.jumped_time, Some(30));
+    state.jump_time(0, None);
+    let out_bit = state
+        .execute_value_or_condition_search("wr_ptr[3] == 1", 50)
+        .unwrap();
+    assert_eq!(out_bit.jumped_time, Some(30));
+
+    // 4. Arbitrary-width 256-bit bus equality + single `&` logical AND (no infinite loop!)
+    state
+        .add_watched_signal("tb.u_ch1.u_fifo.wide_bus", Some(Radix::Hex), false)
+        .unwrap();
+    state.selected_signal_idx = 2;
+    let hex_256 = format!("0x8{}_ab", "0".repeat(61));
+    state.jump_time(0, None);
+    let out_wide = state
+        .execute_value_or_condition_search(&format!("wide_bus = {hex_256} & wr_ptr = 0x9"), 50)
+        .unwrap();
+    assert_eq!(out_wide.jumped_time, Some(30));
+
+    // 5. 4-state X / Z matching (`=x`, `!= x`, `=z`)
+    state
+        .add_watched_signal("tb.u_ch1.u_fifo.data", Some(Radix::Hex), false)
+        .unwrap();
+    state.selected_signal_idx = 3;
+    state.jump_time(0, None);
+    let out_x = state.execute_value_or_condition_search("=x", 50).unwrap();
+    assert_eq!(out_x.jumped_time, Some(30));
+    let out_z = state.execute_value_or_condition_search("=8'hz", 50).unwrap();
+    assert_eq!(out_z.jumped_time, Some(40));
+    let out_not_x = state.execute_value_or_condition_search("data != x", 50).unwrap();
+    assert!(out_not_x.matches.iter().any(|m| m.start_time == 0));
+    assert!(out_not_x.matches.iter().all(|m| m.start_time != 30));
+
+    // 6. Shorthand edge search `rising` on clk + multi-match stepping
+    state.add_watched_signal("tb.clk", Some(Radix::Bin), false).unwrap();
+    state.selected_signal_idx = 4;
+    state.jump_time(0, None);
+    let out_rise = state.execute_value_or_condition_search("rising", 50).unwrap();
+    assert_eq!(out_rise.matches.len(), 3); // T=10, 30, 50
+    assert_eq!(out_rise.jumped_time, Some(10));
+    let (_, r2, _, rt2) = state.step_trigger_match(true).unwrap();
+    assert_eq!((r2, rt2), (2, 30));
+
+    // 7. Zero matches produces clean "No matches" message (not "match 1/0")
+    let out_none = state.execute_value_or_condition_search("wr_ptr = 0xf", 50).unwrap();
+    assert!(out_none.matches.is_empty());
+    assert!(out_none.status_line.contains("No matches"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn fsdb_compact_open_and_windowed_cache_refill() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "lazy_wave_fsdb_win_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let bridge_path = tmp_dir.join("mock_window_bridge.py");
+    let fake_fsdb = tmp_dir.join("huge.fsdb");
+    fs::write(&fake_fsdb, b"MOCK_HUGE_FSDB").unwrap();
+
+    // Mock bridge emitting compact `scopes_c`/`vars_c` and enforcing a small cap (20 changes/call)
+    // to exercise windowed refill, cache hits, zoomed-out no-thrash, and backward jumps.
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+PREFIX = "@@LW_JSON@@"
+# Signal 1 (clk): toggles every 10ns from 0..1000ns (101 transitions)
+# Signal 2 (cnt[7:0]): increments every 10ns from 0..1000ns (101 transitions)
+# Signal 3 (flag): low-toggle signal (only 2 transitions across whole sim)
+SIGNALS = {
+    1: [[t, "1" if ((t // 10) % 2 == 1) else "0"] for t in range(0, 1001, 10)],
+    2: [[t, f"{(t // 10) & 0xff:08b}"] for t in range(0, 1001, 10)],
+    3: [[0, "0"], [720, "1"]],
+}
+MAX_CAP = 20
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    op = req.get("op")
+    if op == "open":
+        resp = {
+            "ok": True,
+            "timescale": "1ns",
+            "min_time": 0,
+            "max_time": 1000,
+            "scopes_c": [
+                [-1, "tb", 0, 1],
+                [0, "u_core", 3, 0],
+            ],
+            "vars_c": [
+                [1, 1, "clk", 0, 0],
+                [2, 1, "cnt", 7, 0],
+                [3, 1, "flag", 0, 0],
+            ],
+        }
+        print(PREFIX + json.dumps(resp), flush=True)
+    elif op == "load_signals":
+        ids = req.get("idcodes", [])
+        req_start = req.get("start_time", 0)
+        req_end = req.get("end_time", 1000)
+        cap = min(req.get("max_changes", MAX_CAP), MAX_CAP)
+        out = []
+        for i in ids:
+            all_ch = SIGNALS.get(i, [])
+            # Emulate ffrGotoXTag(req_start): start at last VC <= req_start
+            start_idx = 0
+            for idx, (t, _) in enumerate(all_ch):
+                if t <= req_start:
+                    start_idx = idx
+                else:
+                    break
+            changes = []
+            truncated = False
+            hit_end = False
+            last_t = req_start
+            for t, bits in all_ch[start_idx:]:
+                if t > req_end:
+                    hit_end = True
+                    break
+                if len(changes) >= cap:
+                    truncated = True
+                    break
+                changes.append([t, bits])
+                last_t = t
+            cov_end = last_t if truncated else (req_end if hit_end else 1000)
+            out.append({
+                "idcode": i,
+                "covered_start": req_start,
+                "covered_end": max(cov_end, req_start),
+                "truncated": truncated,
+                "changes": changes,
+            })
+        print(PREFIX + json.dumps({"ok": True, "signals": out}), flush=True)
+    elif op == "close":
+        print(PREFIX + json.dumps({"ok": True}), flush=True)
+        break
+"#;
+    fs::write(&bridge_path, script).unwrap();
+    let mut perms = fs::metadata(&bridge_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&bridge_path, perms).unwrap();
+
+    let wave = WaveEngine::open_with_bridge(&fake_fsdb, Some(&bridge_path))
+        .expect("open compact fsdb");
+    assert_eq!(wave.total_signal_count(), 3);
+    assert_eq!(wave.loaded_signal_count(), 0);
+    assert_eq!(wave.fsdb_load_request_count(), 0);
+
+    let scopes = wave.all_scopes_flat();
+    assert_eq!(scopes.len(), 2);
+    assert_eq!(scopes[1].full_path, "tb.u_core");
+    assert_eq!(scopes[1].depth, 1);
+    let cnt_meta = wave.resolve_signal("cnt").unwrap();
+    assert_eq!(cnt_meta.full_path, "tb.u_core.cnt");
+    assert_eq!(cnt_meta.width, 8);
+    assert_eq!(cnt_meta.display_name, "cnt[7:0]");
+
+    let mut state = AppState::new(
+        wave,
+        RtlIndex::empty(),
+        SimLog::empty(),
+        fake_fsdb.clone(),
+        None,
+        None,
+        "127.0.0.1:8081".to_string(),
+        None,
+    );
+    assert!(state.watched.is_empty());
+    assert_eq!(state.wave.fsdb_load_request_count(), 0);
+
+    // 1. Add cnt and flag on initial zoomed-out viewport [0..1000]
+    state.add_watched_signal("cnt", Some(Radix::Dec), false).unwrap();
+    state.add_watched_signal("flag", Some(Radix::Bin), false).unwrap();
+    let reqs_after_add = state.wave.fsdb_load_request_count();
+    assert_eq!(reqs_after_add, 2);
+
+    // 2. Redrawing zoomed-out viewport [0..1000] repeatedly must NOT thrash bridge!
+    let backend = TestBackend::new(120, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::draw(f, &mut state)).unwrap();
+    terminal.draw(|f| ui::draw(f, &mut state)).unwrap();
+    assert_eq!(
+        state.wave.fsdb_load_request_count(),
+        reqs_after_add,
+        "redrawing same zoomed-out viewport must hit cache"
+    );
+
+    // 3. Scrubbing inside loaded window [0..180] hits cache with ZERO bridge calls
+    for t in [10u64, 50, 100, 150] {
+        let v = state.wave.get_value_at("cnt", t, Radix::Dec).unwrap();
+        assert_eq!(v.formatted, format!("{}", t / 10));
+    }
+    assert_eq!(state.wave.fsdb_load_request_count(), reqs_after_add);
+
+    // 4. Jump far outside cached window to T=720 (viewport [700..780]): triggers ONE refill
+    state.jump_time(720, Some(80));
+    terminal.draw(|f| ui::draw(f, &mut state)).unwrap();
+    let reqs_after_jump = state.wave.fsdb_load_request_count();
+    assert_eq!(reqs_after_jump, reqs_after_add + 1);
+    let cnt_720 = state.wave.get_value_at("cnt", 720, Radix::Dec).unwrap();
+    assert_eq!(cnt_720.formatted, "72");
+    let flag_720 = state.wave.get_value_at("flag", 720, Radix::Bin).unwrap();
+    assert_eq!(flag_720.formatted, "1");
+    // Scrubbing around 720..800 hits cache with ZERO extra bridge calls
+    for t in [730u64, 750, 780] {
+        let v = state.wave.get_value_at("cnt", t, Radix::Dec).unwrap();
+        assert_eq!(v.formatted, format!("{}", t / 10));
+    }
+    assert_eq!(state.wave.fsdb_load_request_count(), reqs_after_jump);
+
+    // 5. Jump backward to T=20: automatically shifts window back and returns exact value
+    let cnt_20 = state.wave.get_value_at("cnt", 20, Radix::Dec).unwrap();
+    assert_eq!(cnt_20.formatted, "2");
+    assert_eq!(state.wave.fsdb_load_request_count(), reqs_after_jump + 1);
+
+    drop(state);
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn uvm_large_hierarchy_collapsible_tree_uvm_toggle_and_o1_signals() {
+    use lazy_wave::state::ScopeFilterMode;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "lazy_wave_uvm_hier_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let bridge_path = tmp_dir.join("mock_uvm_bridge.py");
+    let fake_fsdb = tmp_dir.join("uvm_soc.fsdb");
+    fs::write(&fake_fsdb, b"MOCK_UVM_FSDB").unwrap();
+
+    // Build a realistic UVM hierarchy with >25 scopes: uvm_pkg + tb.{uvm_test_top (40 children), u_dut.{u_core}}
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+PREFIX = "@@LW_JSON@@"
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    op = req.get("op")
+    if op == "open":
+        scopes_c = [
+            [-1, "uvm_pkg", 1, 2],      # idx 0 (UVM package root)
+            [0, "uvm_root", 1, 0],      # idx 1
+            [0, "uvm_factory", 1, 0],   # idx 2
+            [-1, "tb", 1, 2],           # idx 3 (primary TB root)
+            [3, "uvm_test_top", 0, 40], # idx 4 (huge UVM subtree!)
+        ]
+        vars_c = [
+            [1, 0, "uvm_ver", 31, 0],
+            [2, 3, "tb_clk", 0, 0],
+        ]
+        next_id = 3
+        for k in range(40):
+            sidx = len(scopes_c)
+            scopes_c.append([4, f"u_agent_{k}", 1, 0])
+            vars_c.append([next_id, sidx, f"mon_val_{k}", 7, 0])
+            next_id += 1
+        dut_idx = len(scopes_c)
+        scopes_c.append([3, "u_dut", 1, 1])
+        vars_c.append([next_id, dut_idx, "dut_rst_n", 0, 0])
+        next_id += 1
+        core_idx = len(scopes_c)
+        scopes_c.append([dut_idx, "u_core", 2, 0])
+        vars_c.append([next_id, core_idx, "pc", 31, 0])
+        next_id += 1
+        vars_c.append([next_id, core_idx, "valid", 0, 0])
+        print(PREFIX + json.dumps({
+            "ok": True,
+            "timescale": "1ns",
+            "min_time": 0,
+            "max_time": 100,
+            "scopes_c": scopes_c,
+            "vars_c": vars_c,
+        }), flush=True)
+    elif op == "close":
+        print(PREFIX + '{"ok":true}', flush=True)
+        break
+"#;
+    fs::write(&bridge_path, script).unwrap();
+    let mut perms = fs::metadata(&bridge_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&bridge_path, perms).unwrap();
+
+    let wave = WaveEngine::open_with_bridge(&fake_fsdb, Some(&bridge_path)).unwrap();
+    let mut state = AppState::new(
+        wave,
+        RtlIndex::empty(),
+        SimLog::empty(),
+        fake_fsdb.clone(),
+        None,
+        None,
+        "127.0.0.1:8081".to_string(),
+        None,
+    );
+
+    // Total scopes = 47; UVM/pkg scopes are hidden by default (`No-UVM`) and tree starts collapsed:
+    //   ▾ tb, ▸ u_dut
+    assert_eq!(state.scopes.len(), 47);
+    assert!(state.hide_uvm_scopes);
+    assert_eq!(state.visible_scope_count(), 2);
+    assert_eq!(state.visible_scope_at(0).unwrap().full_path, "tb");
+    assert_eq!(state.visible_scope_at(1).unwrap().full_path, "tb.u_dut");
+
+    // Render [2] Hierarchy and verify `No-UVM` badge and `▸` / `▾` icons out of the box
+    let backend = TestBackend::new(130, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::draw(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..32 {
+        for x in 0..130 {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("No-UVM"), "expected No-UVM badge in:\n{screen}");
+    assert!(screen.contains("▸ u_dut"), "expected collapsed icon on u_dut in:\n{screen}");
+
+    // Expand tb.u_dut -> reveals tb.u_dut.u_core (now 3 visible rows)
+    state.selected_scope_idx = 1;
+    assert!(state.expand_selected_scope());
+    assert_eq!(state.visible_scope_count(), 3);
+    assert_eq!(state.visible_scope_at(2).unwrap().full_path, "tb.u_dut.u_core");
+
+    // Refresh signals on u_core via O(1) scope_to_vars index
+    state.selected_scope_idx = 2;
+    state.refresh_scope_signals();
+    assert_eq!(state.scope_signals.len(), 2);
+    assert!(state.scope_signals.iter().any(|s| s.name == "pc" && s.width == 32));
+
+    // Collapse/jump parent from leaf u_core -> jumps up to tb.u_dut, then collapses tb.u_dut
+    assert!(state.collapse_or_jump_parent_scope());
+    assert_eq!(state.visible_scope_at(state.selected_scope_idx).unwrap().full_path, "tb.u_dut");
+    assert!(state.collapse_or_jump_parent_scope());
+    assert_eq!(state.visible_scope_count(), 2);
+
+    // Toggle `u` to reveal UVM scopes (still collapsed to 1 line each: 4 total rows)
+    assert!(!state.toggle_hide_uvm_scopes());
+    assert_eq!(state.visible_scope_count(), 4);
+    assert_eq!(state.visible_scope_at(0).unwrap().full_path, "uvm_pkg");
+    assert_eq!(state.visible_scope_at(2).unwrap().full_path, "tb.uvm_test_top");
+
+    // Test `!uvm` exclusion filter when UVM scopes are visible
+    state.set_scope_filter("!uvm".to_string(), ScopeFilterMode::Instance);
+    let vis = state.visible_scopes();
+    assert!(vis.iter().all(|s| !s.full_path.contains("uvm")));
+    assert!(vis.iter().any(|s| s.full_path == "tb.u_dut.u_core"));
+
+    drop(state);
     let _ = fs::remove_dir_all(&tmp_dir);
 }

@@ -1,4 +1,4 @@
-use crate::state::{AppState, ModalState, TriggerEntry};
+use crate::state::{AppState, ModalState};
 use crate::wave::parse_timestamp_str;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -79,11 +79,105 @@ pub fn render_modal(f: &mut Frame, state: &AppState) {
             );
             f.render_widget(list, chunks[1]);
         }
-        ModalState::CommandPrompt { input, error } => {
-            let area = centered_rect(60, 26, f.area());
+        ModalState::ScopeFilter { query, mode } => {
+            let area = centered_rect(65, 60, f.area());
             f.render_widget(Clear, area);
             let block = Block::default()
-                .title(" Command Prompt — Jump Time (e.g. 1420ns) or Condition (e.g. awvalid && !awready) ")
+                .title(format!(
+                    " Filter Hierarchy [Mode: {}] (Tab: Mode, Enter: Apply, Esc: Close) ",
+                    mode.label()
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow));
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(3)])
+                .split(inner);
+
+            let input = Paragraph::new(format!("filter [{}]: {query}_", mode.label()))
+                .style(Style::default().fg(Color::Yellow))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Regex / Substring (!pat excludes, empty clears) "),
+                );
+            f.render_widget(input, chunks[0]);
+
+            // Live preview of matching scopes
+            let raw_pat = query.trim();
+            let (negate, pat) = match raw_pat.strip_prefix('!') {
+                Some(rest) if !rest.trim().is_empty() => (true, rest.trim()),
+                _ => (false, raw_pat),
+            };
+            let re = if pat.is_empty() {
+                None
+            } else {
+                regex::Regex::new(&format!("(?i){pat}")).ok()
+            };
+            let pat_lower = pat.to_ascii_lowercase();
+            let matches_str = |s: &str| -> bool {
+                if pat.is_empty() {
+                    true
+                } else if let Some(ref r) = re {
+                    r.is_match(s)
+                } else {
+                    s.to_ascii_lowercase().contains(&pat_lower)
+                }
+            };
+            let preview: Vec<ListItem> = state
+                .scopes
+                .iter()
+                .filter(|s| {
+                    if state.hide_uvm_scopes && crate::state::is_uvm_clutter_name(&s.name) {
+                        return false;
+                    }
+                    let mod_name = state.scope_module_name(&s.full_path).unwrap_or("");
+                    let hit = match mode {
+                        crate::state::ScopeFilterMode::All => {
+                            matches_str(&s.full_path) || matches_str(mod_name)
+                        }
+                        crate::state::ScopeFilterMode::Instance => {
+                            matches_str(&s.full_path) || matches_str(&s.name)
+                        }
+                        crate::state::ScopeFilterMode::Module => {
+                            if pat.is_empty() {
+                                !mod_name.is_empty()
+                            } else {
+                                !mod_name.is_empty() && matches_str(mod_name)
+                            }
+                        }
+                    };
+                    if pat.is_empty() { hit } else { hit != negate }
+                })
+                .take(40)
+                .map(|s| {
+                    let mod_suffix = state
+                        .scope_module_name(&s.full_path)
+                        .map(|m| format!(" : {m}"))
+                        .unwrap_or_default();
+                    ListItem::new(format!("{}{mod_suffix} ({} sig)", s.full_path, s.signal_count))
+                })
+                .collect();
+
+            let list = List::new(preview).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" Matching Scopes (of {}) ", state.scopes.len())),
+            );
+            f.render_widget(list, chunks[1]);
+        }
+        ModalState::CommandPrompt { input, error } => {
+            let area = centered_rect(66, 30, f.area());
+            f.render_widget(Clear, area);
+            let sel_hint = state
+                .selected_signal()
+                .map(|s| format!(" [selected: {}]", s.display_name))
+                .unwrap_or_default();
+            let block = Block::default()
+                .title(format!(" Command / Match{sel_hint} "))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Yellow));
             let inner = block.inner(area);
@@ -95,7 +189,11 @@ pub fn render_modal(f: &mut Frame, state: &AppState) {
                     Span::styled(format!("{input}_"), Style::default().fg(Color::White)),
                 ]),
                 Line::from(Span::styled(
-                    "Press Enter to execute, Esc to cancel",
+                    "Time: 1420ns | Selected sig: =0x8, 4'h8, rising, falling, x, z",
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Line::from(Span::styled(
+                    "Expr: wr_ptr = 0x8 | wr_ptr[3:0] == 4'h8 | awvalid && !awready  (n/N steps)",
                     Style::default().fg(Color::DarkGray),
                 )),
             ];
@@ -142,7 +240,7 @@ pub fn render_modal(f: &mut Frame, state: &AppState) {
             f.render_widget(block, area);
 
             let help_rows = [
-                ("0, 1-5 / Tab", "Focus Waveform [0] or sidebar panel [1]-[5] / cycle"),
+                ("0, 1-6 / Tab", "Focus Waveform [0], sidebar [1]-[5], or RTL/Log [6] / cycle"),
                 ("[ / ]", "Switch sub-tabs inside active sidebar panel"),
                 ("j / k / Up / Down", "Move selection in active panel or waveform"),
                 ("h / l / Left / Right", "Scrub cursor T backward / forward in time"),
@@ -153,12 +251,17 @@ pub fn render_modal(f: &mut Frame, state: &AppState) {
                 ("Space / d", "Pin/add signal from scope or delete signal/marker"),
                 ("Enter", "Open scope signals, jump to marker/log error, or focus [0]"),
                 ("o", "Cycle bottom sub-pane (RTL Source / Sim Log / Hidden)"),
-                ("v", "Toggle waveform style (Crisp multi-row / Compact 1-row)"),
+                ("J / K / PgUp / PgDn", "Scroll bottom [6] RTL Source / Sim Log (Home re-centers)"),
+                ("v", "Toggle Unicode style (Crisp multi-row / Compact 1-row)"),
+                ("g", "Toggle Ghostty / Kitty pixel graphics waveform renderer"),
                 ("+ / _", "Expand / shrink focused pane (Normal / Half / Fullscreen)"),
                 ("F", "Toggle Follow-AI live viewport tracking"),
                 ("Esc", "Cancel active AI query and reclaim BATON: USER"),
                 ("/", "Fuzzy/regex search signals across hierarchy"),
-                (":", "Jump to timestamp (e.g. 1420ns) or find condition"),
+                ("f / c / u", "[2] Filter scopes (!pat excludes) / clear / toggle hide UVM+pkg"),
+                ("Space / ← / →", "[2] Expand/collapse hierarchy tree or open/exit scope signals"),
+                (":", "Jump to timestamp (e.g. 1420ns) or value/condition (e.g. wr_ptr == 0x8)"),
+                ("n / N", "Jump to next / previous match of last ':' value/condition search"),
                 ("?", "Toggle this help cheatsheet"),
                 ("q", "Quit lazy-wave cleanly"),
             ];
@@ -290,6 +393,40 @@ pub fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> bool {
                 state.modal = ModalState::MarkerPrompt { input };
             }
         },
+        ModalState::ScopeFilter { mut query, mut mode } => match key.code {
+            KeyCode::Esc => {
+                state.modal = ModalState::None;
+            }
+            KeyCode::Tab => {
+                mode = mode.next();
+                state.modal = ModalState::ScopeFilter { query, mode };
+            }
+            KeyCode::Backspace => {
+                query.pop();
+                state.modal = ModalState::ScopeFilter { query, mode };
+            }
+            KeyCode::Char(c) => {
+                query.push(c);
+                state.modal = ModalState::ScopeFilter { query, mode };
+            }
+            KeyCode::Enter => {
+                let q = query.trim().to_string();
+                state.set_scope_filter(q.clone(), mode);
+                let cnt = state.visible_scope_count();
+                state.status_message = if q.is_empty() {
+                    Some("Cleared hierarchy filter".to_string())
+                } else {
+                    Some(format!(
+                        "Hierarchy filter [{}]: '{q}' ({cnt} scope(s))",
+                        mode.label()
+                    ))
+                };
+                state.modal = ModalState::None;
+            }
+            _ => {
+                state.modal = ModalState::ScopeFilter { query, mode };
+            }
+        },
         ModalState::CommandPrompt { mut input, .. } => match key.code {
             KeyCode::Esc => {
                 state.modal = ModalState::None;
@@ -311,21 +448,9 @@ pub fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> bool {
                     state.status_message = Some(format!("Jumped to T={}", state.wave.format_time(t)));
                     state.modal = ModalState::None;
                 } else {
-                    match state.wave.find_condition(&cmd, None, None, 50) {
-                        Ok(matches) => {
-                            let intervals: Vec<(u64, u64)> =
-                                matches.iter().map(|m| (m.start_time, m.end_time)).collect();
-                            let count = intervals.len();
-                            if let Some(&(first_t, _)) = intervals.first() {
-                                state.jump_time(first_t, None);
-                            }
-                            state.triggers.push(TriggerEntry {
-                                expr: cmd.clone(),
-                                matches: intervals,
-                            });
-                            state.status_message = Some(format!(
-                                "Condition '{cmd}': {count} match(es)"
-                            ));
+                    match state.execute_value_or_condition_search(&cmd, 500) {
+                        Ok(outcome) => {
+                            state.status_message = Some(outcome.status_line);
                             state.modal = ModalState::None;
                         }
                         Err(e) => {

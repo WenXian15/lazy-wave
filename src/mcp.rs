@@ -491,8 +491,10 @@ impl LazyWaveMcp {
         let _ct = self.begin_ai_tool("wave_find_condition", &p.expr).await;
         let res = {
             let mut st = self.state.write().await;
-            st.wave.find_condition(
+            let preferred: Vec<String> = st.watched.iter().map(|w| w.full_path.clone()).collect();
+            st.wave.find_condition_with_preferred(
                 &p.expr,
+                &preferred,
                 p.start_time,
                 p.end_time,
                 p.max_matches.unwrap_or(50),

@@ -78,11 +78,34 @@
 
   /* Left Hierarchy Sidebar */
   aside.sidebar {
-    width: 275px; flex: 0 0 275px;
-    background: var(--panel2); border-right: 1px solid var(--border);
+    width: 300px; flex: 0 0 300px; min-width: 180px; max-width: 780px;
+    background: var(--panel2); overflow: hidden;
     display: flex; flex-direction: column; min-height: 0;
   }
   aside.sidebar.collapsed { display: none; }
+  .vsplit {
+    width: 8px; flex: 0 0 8px; cursor: col-resize; position: relative;
+    background: #162032; border-left: 1px solid var(--border); border-right: 1px solid var(--border);
+    transition: background 0.12s; touch-action: none;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .vsplit::after {
+    content: "⋮"; font-size: 11px; color: #475569; pointer-events: none;
+  }
+  .vsplit:hover, .vsplit.dragging { background: rgba(56, 189, 248, 0.35); border-color: var(--cyan); }
+  .vsplit:hover::after, .vsplit.dragging::after { color: var(--cyan); }
+  .vsplit.hidden { display: none; }
+  .hsplit {
+    height: 8px; flex: 0 0 8px; cursor: row-resize; position: relative;
+    background: #162032; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+    transition: background 0.12s; touch-action: none;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .hsplit::after {
+    content: "⋯"; font-size: 11px; color: #475569; pointer-events: none; line-height: 1;
+  }
+  .hsplit:hover, .hsplit.dragging { background: rgba(56, 189, 248, 0.35); border-color: var(--cyan); }
+  .hsplit:hover::after, .hsplit.dragging::after { color: var(--cyan); }
   .side-hdr {
     padding: 6px 10px; font-size: 11px; font-weight: 600; text-transform: uppercase;
     letter-spacing: 0.5px; color: var(--muted); border-bottom: 1px solid var(--border);
@@ -94,13 +117,14 @@
   }
   .side-search input { flex: 1; width: auto; min-width: 0; }
   .scope-list, .scope-sigs {
-    overflow-y: auto; font-family: var(--mono); font-size: 12px;
+    overflow: auto; font-family: var(--mono); font-size: 12px;
   }
-  .scope-list { flex: 0 0 44%; border-bottom: 1px solid var(--border); }
-  .scope-sigs { flex: 1; }
+  .scope-list { flex: 0 0 46%; min-height: 80px; }
+  .scope-sigs { flex: 1; min-height: 80px; }
   .scope-item, .sig-pick {
-    padding: 4px 8px; cursor: pointer; display: flex; align-items: center;
-    justify-content: space-between; gap: 6px; white-space: nowrap; overflow: hidden;
+    padding: 4px 10px 4px 8px; cursor: pointer; display: flex; align-items: center;
+    justify-content: space-between; gap: 8px; white-space: nowrap;
+    min-width: max-content; width: 100%;
   }
   .scope-item:hover, .sig-pick:hover { background: #1e293b; }
   .scope-item.active { background: rgba(56,189,248,0.14); color: var(--cyan); }
@@ -109,7 +133,7 @@
     flex-shrink: 0; font-size: 11px;
   }
   .tree-toggle:hover { color: var(--text); }
-  .scope-label { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .scope-label { flex: 1; }
   .scope-mod { color: var(--muted); font-size: 10.5px; }
   .sig-width {
     font-size: 10px; color: var(--muted); background: #0b0f17;
@@ -128,8 +152,8 @@
     flex: 1; display: flex; min-height: 180px; position: relative; overflow: hidden;
   }
   .gutter {
-    width: 310px; flex: 0 0 310px; background: var(--panel);
-    border-right: 1px solid var(--border); display: flex; flex-direction: column;
+    width: 310px; flex: 0 0 310px; min-width: 200px; max-width: 680px; background: var(--panel);
+    display: flex; flex-direction: column;
     overflow: hidden;
   }
   .gutter-hdr {
@@ -201,10 +225,10 @@
 
   /* Bottom Drawer */
   .drawer {
-    height: 225px; flex: 0 0 225px; background: var(--panel);
-    border-top: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0;
+    height: 225px; flex: 0 0 225px; min-height: 90px; background: var(--panel);
+    display: flex; flex-direction: column; overflow: hidden;
   }
-  .drawer.collapsed { height: 32px; flex: 0 0 32px; }
+  .drawer.collapsed { height: 32px !important; min-height: 32px; flex: 0 0 32px; }
   .drawer-tabs {
     height: 32px; flex: 0 0 32px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; gap: 2px; padding: 0 10px; background: var(--panel2);
@@ -303,12 +327,17 @@
     <aside class="sidebar" id="sidebar">
       <div class="side-hdr">
         <span>Hierarchy Tree</span>
-        <span id="scopeCount">0</span>
+        <div style="display:flex;align-items:center;gap:4px">
+          <button class="btn mini" id="btnSideNarrow" title="Narrower sidebar">◀</button>
+          <button class="btn mini" id="btnSideWide" title="Wider sidebar">▶</button>
+          <span id="scopeCount">0</span>
+        </div>
       </div>
       <div class="side-search">
         <input id="scopeFilterInput" class="tinput" placeholder="Filter scopes / modules..." />
       </div>
       <div class="scope-list" id="scopeList"></div>
+      <div class="hsplit" id="splitSideInner" title="Drag to resize Hierarchy / Signals"></div>
       <div class="side-hdr">
         <span id="sigScopeTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Signals</span>
         <div style="display:flex;align-items:center;gap:4px">
@@ -322,10 +351,11 @@
       </div>
       <div class="scope-sigs" id="scopeSigs"></div>
     </aside>
+    <div class="vsplit" id="splitSidebar" title="Drag to resize Hierarchy Tree"></div>
 
     <div class="workspace">
       <div class="wave-split">
-        <div class="gutter">
+        <div class="gutter" id="gutter">
           <div class="gutter-hdr">
             <div style="display:flex;align-items:center;gap:6px">
               <span>Signals</span>
@@ -335,17 +365,19 @@
           </div>
           <div class="gutter-rows" id="gutterRows"></div>
         </div>
+        <div class="vsplit" id="splitGutter" title="Drag to resize Signal Gutter"></div>
         <div class="canvas-wrap" id="canvasWrap">
           <canvas id="waveCanvas"></canvas>
           <div id="hoverTip"></div>
         </div>
       </div>
 
+      <div class="hsplit" id="splitDrawer" title="Drag to resize bottom drawer"></div>
       <div class="drawer" id="drawer">
         <div class="drawer-tabs">
           <div class="dtab active" data-tab="rtl">RTL Source</div>
           <div class="dtab" data-tab="trace">Driver / Load Trace <span id="traceBadge"></span></div>
-          <div class="dtab" data-tab="log">Sim Log</div>
+          <div class="dtab" data-tab="log">Sim Log <span id="logBadge"></span></div>
           <div class="dtab" data-tab="ai">AI Co-Pilot <span id="aiBadge"></span></div>
           <div class="spacer"></div>
           <span id="rtlTitle" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-right:10px"></span>
@@ -388,6 +420,10 @@
   // [{ type: 'group', name, count, collapsed, y, h }, { type: 'signal', sig, y, h }]
   let layoutRows = [];
   let traceResult = null;
+  let logMode = 'all'; // 'all' | 'errors' | 'around'
+  let logSearch = '';
+  let logOffset = 0;
+  let logData = null;
 
   let isPanning = false;
   let panStartX = 0;
@@ -585,7 +621,7 @@
     document.getElementById('sigPickCount').textContent = scopeSigCache.length;
     el.innerHTML = scopeSigCache.map(s => `
       <div class="sig-pick" data-add="${esc(s.full_path)}">
-        <span style="flex:1;overflow:hidden;text-overflow:ellipsis" title="${esc(s.full_path)}">${esc(s.display_name)}</span>
+        <span style="flex:1" title="${esc(s.full_path)}">${esc(s.display_name)}</span>
         <span class="sig-width">${s.width}b</span>
         <span class="sig-add-btn">+</span>
       </div>
@@ -967,6 +1003,10 @@
     document.getElementById('cursorHdr').textContent = `T = ${fmtTime(state.cursor_time)}`;
     document.getElementById('aiBadge').textContent =
       state.mcp_call_count ? `(${state.hypotheses.length}H / ${state.mcp_call_count})` : '';
+    const logCnt = state.simlog_total_lines || 0;
+    const errCnt = state.simlog_error_count || 0;
+    document.getElementById('logBadge').textContent =
+      logCnt ? (errCnt ? `(${logCnt} • ${errCnt} err)` : `(${logCnt})`) : '';
   }
 
   function renderGutter() {
@@ -1024,8 +1064,15 @@
 
     if (activeTab === 'rtl') {
       if (!state.rtl) {
-        titleEl.textContent = '';
-        body.innerHTML = '<div style="color:var(--muted)">No RTL source loaded. Start lazy-wave with <code>--rtl-dir</code> or <code>--daidir</code>.</div>';
+        titleEl.textContent = state.daidir ? `KDB: ${state.daidir}` : '';
+        const selSig = (state.signals && state.signals[state.selected_signal_idx])
+          ? state.signals[state.selected_signal_idx].full_path
+          : null;
+        if (state.daidir) {
+          body.innerHTML = `<div style="color:var(--muted)">Connected to Verdi KDB <code>${esc(state.daidir)}</code> (NPI: <b>${esc(state.npi_status || 'active')}</b>), but no RTL source/driver location matched ${selSig ? `<code>${esc(selSig)}</code>` : 'the selected signal'}.</div>`;
+        } else {
+          body.innerHTML = '<div style="color:var(--muted)">No RTL source loaded. Start lazy-wave with <code>--rtl-dir</code> or <code>--daidir</code>.</div>';
+        }
         return;
       }
       titleEl.textContent = `${state.rtl.file}:${state.rtl.center_line}`;
@@ -1055,17 +1102,47 @@
       const html = candBar + rows;
       if (body._last !== html) { body.innerHTML = html; body._last = html; }
     } else if (activeTab === 'log') {
-      titleEl.textContent = `Centered @ ${fmtTime(state.cursor_time)}`;
-      const logs = state.simlog || [];
-      if (!logs.length) {
+      const total = state.simlog_total_lines || 0;
+      if (!total) {
+        titleEl.textContent = '';
         body.innerHTML = '<div style="color:var(--muted)">No simulation log loaded. Pass <code>--log</code>.</div>';
         return;
       }
-      const html = logs.map(e => {
+      if (!logData) {
+        fetchLog();
+        return;
+      }
+      const lines = logData.lines || [];
+      const endLine = Math.min(logData.matched_total, logData.offset + lines.length);
+      titleEl.textContent = `${logData.matched_total ? `${logData.offset + 1}-${endLine} of ${logData.matched_total}` : '0 matches'} (${logData.total_errors} err)`;
+      const toolbar = `<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;position:sticky;top:0;background:var(--panel);padding-bottom:4px;border-bottom:1px solid var(--border)">
+        <button class="btn mini ${logMode==='all'?'active':''}" data-logmode="all">Full Log</button>
+        <button class="btn mini ${logMode==='errors'?'active':''}" data-logmode="errors">Errors & Warn (${logData.total_errors})</button>
+        <button class="btn mini ${logMode==='around'?'active':''}" data-logmode="around">Around T</button>
+        <input id="logSearchBox" class="tinput" style="padding:2px 6px;font-size:11px;width:190px" placeholder="Search log..." value="${esc(logSearch)}" />
+        <div class="spacer"></div>
+        <button class="btn mini" data-logpage="prev" ${logData.offset<=0?'disabled':''}>◀ Prev</button>
+        <button class="btn mini" data-logpage="next" ${endLine>=logData.matched_total?'disabled':''}>Next ▶</button>
+      </div>`;
+      const rows = lines.map(e => {
         const tsAttr = e.timestamp != null ? ` data-jump="${e.timestamp}"` : '';
-        return `<div class="log-row log-${esc(e.severity)}"${tsAttr}>${String(e.line_no).padStart(4,' ')}  ${esc(e.text)}</div>`;
-      }).join('');
-      if (body._last !== html) { body.innerHTML = html; body._last = html; }
+        return `<div class="log-row log-${esc(e.severity)}"${tsAttr}>${String(e.line_no).padStart(5,' ')}  ${esc(e.text)}</div>`;
+      }).join('') || '<div style="color:var(--muted)">No matching log lines.</div>';
+      const html = toolbar + rows;
+      if (body._last !== html) {
+        body.innerHTML = html;
+        body._last = html;
+        const inp = document.getElementById('logSearchBox');
+        if (inp) {
+          inp.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') {
+              logSearch = inp.value;
+              logOffset = 0;
+              fetchLog();
+            }
+          });
+        }
+      }
     } else {
       titleEl.textContent = state.ai_goal || '';
       const hyps = (state.hypotheses || []).map(h => {
@@ -1394,6 +1471,21 @@
   document.getElementById('btnTraceDrv').onclick = () => runTrace('driver');
   document.getElementById('btnTraceLoad').onclick = () => runTrace('load');
 
+  async function fetchLog() {
+    const params = new URLSearchParams({
+      mode: logMode,
+      offset: String(logOffset),
+      limit: '500',
+    });
+    if (logSearch.trim()) params.set('search', logSearch.trim());
+    const res = await fetch(`/api/log?${params.toString()}`);
+    if (res.ok) {
+      logData = await res.json();
+      document.getElementById('drawerBody')._last = null;
+      renderDrawer();
+    }
+  }
+
   function switchDrawerTab(name) {
     document.querySelectorAll('.dtab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
     activeTab = name;
@@ -1404,14 +1496,99 @@
       document.getElementById('btnDrawerToggle').textContent = '▾';
       resizeCanvas();
     }
-    renderDrawer();
+    if (name === 'log') {
+      fetchLog();
+    } else {
+      renderDrawer();
+    }
   }
 
   // --- Toolbar & Drawer Controls ---
   document.getElementById('btnSidebar').onclick = () => {
-    document.getElementById('sidebar').classList.toggle('collapsed');
+    const sb = document.getElementById('sidebar');
+    sb.classList.toggle('collapsed');
+    document.getElementById('splitSidebar').classList.toggle('hidden', sb.classList.contains('collapsed'));
     resizeCanvas();
   };
+
+  // --- Draggable Splitters (Pointer Events with capture + flex-basis updates) ---
+  function setSidebarWidth(w) {
+    const clamped = Math.max(180, Math.min(780, Math.round(w)));
+    const sb = document.getElementById('sidebar');
+    sb.style.width = `${clamped}px`;
+    sb.style.flex = `0 0 ${clamped}px`;
+    resizeCanvas();
+  }
+  document.getElementById('btnSideNarrow').onclick = () => {
+    setSidebarWidth(document.getElementById('sidebar').getBoundingClientRect().width - 80);
+  };
+  document.getElementById('btnSideWide').onclick = () => {
+    setSidebarWidth(document.getElementById('sidebar').getBoundingClientRect().width + 100);
+  };
+
+  function wireSplitter(handleId, axis, getStart, applySize) {
+    const handle = document.getElementById(handleId);
+    if (!handle) return;
+    handle.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      handle.setPointerCapture(e.pointerId);
+      handle.classList.add('dragging');
+      const startPointer = axis === 'x' ? e.clientX : e.clientY;
+      const startSize = getStart();
+      const onMove = (ev) => {
+        const delta = (axis === 'x' ? ev.clientX : ev.clientY) - startPointer;
+        applySize(startSize, delta);
+        resizeCanvas();
+      };
+      const onUp = (ev) => {
+        handle.classList.remove('dragging');
+        try { handle.releasePointerCapture(ev.pointerId); } catch (_) {}
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        handle.removeEventListener('pointercancel', onUp);
+      };
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+      handle.addEventListener('pointercancel', onUp);
+    });
+  }
+
+  wireSplitter(
+    'splitSidebar', 'x',
+    () => document.getElementById('sidebar').getBoundingClientRect().width,
+    (startW, dx) => setSidebarWidth(startW + dx)
+  );
+  wireSplitter(
+    'splitGutter', 'x',
+    () => document.getElementById('gutter').getBoundingClientRect().width,
+    (startW, dx) => {
+      const w = Math.max(200, Math.min(680, Math.round(startW + dx)));
+      const g = document.getElementById('gutter');
+      g.style.width = `${w}px`;
+      g.style.flex = `0 0 ${w}px`;
+    }
+  );
+  wireSplitter(
+    'splitDrawer', 'y',
+    () => document.getElementById('drawer').getBoundingClientRect().height,
+    (startH, dy) => {
+      const d = document.getElementById('drawer');
+      if (d.classList.contains('collapsed')) return;
+      const h = Math.max(90, Math.min(Math.round(window.innerHeight * 0.75), Math.round(startH - dy)));
+      d.style.height = `${h}px`;
+      d.style.flex = `0 0 ${h}px`;
+    }
+  );
+  wireSplitter(
+    'splitSideInner', 'y',
+    () => document.getElementById('scopeList').getBoundingClientRect().height,
+    (startH, dy) => {
+      const sl = document.getElementById('scopeList');
+      const sbH = document.getElementById('sidebar').getBoundingClientRect().height;
+      const h = Math.max(80, Math.min(Math.round(sbH - 160), Math.round(startH + dy)));
+      sl.style.flex = `0 0 ${h}px`;
+    }
+  );
   document.getElementById('btnPrevEdge').onclick = async () => {
     const r = await apiAction({ op: 'jump_edge', direction: 'prev' });
     if (!r.ok) showToast(r.error || 'No previous edge');
@@ -1465,6 +1642,20 @@
     resizeCanvas();
   };
   document.getElementById('drawerBody').addEventListener('click', async (e) => {
+    const lm = e.target.closest('[data-logmode]');
+    if (lm) {
+      logMode = lm.dataset.logmode;
+      logOffset = 0;
+      fetchLog();
+      return;
+    }
+    const lp = e.target.closest('[data-logpage]');
+    if (lp) {
+      if (lp.dataset.logpage === 'prev') logOffset = Math.max(0, logOffset - 500);
+      else logOffset += 500;
+      fetchLog();
+      return;
+    }
     const cand = e.target.closest('[data-addcand]');
     if (cand) {
       await apiAction({ op: 'add_signal', signal: cand.dataset.addcand });

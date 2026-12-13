@@ -12,6 +12,15 @@ use ratatui::{
 };
 
 pub fn draw(f: &mut Frame, state: &mut AppState) {
+    state.kitty_viewport = None;
+    if !state.watched.is_empty() {
+        let paths: Vec<String> = state.watched.iter().map(|w| w.full_path.clone()).collect();
+        let lo = state.view_start.min(state.cursor_time);
+        let hi = state.view_end.max(state.cursor_time);
+        let _ = state
+            .wave
+            .ensure_loaded_many_range_preferred(&paths, &[], lo, hi);
+    }
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(8), Constraint::Length(1)])
@@ -79,7 +88,7 @@ fn panel_border_style(focused: bool, ai_active: bool) -> Style {
 
 fn draw_sidebar(f: &mut Frame, area: Rect, state: &mut AppState) {
     let active_sidebar = match state.focus {
-        FocusPanel::Waveform => FocusPanel::Signals,
+        FocusPanel::Waveform | FocusPanel::BottomPane => FocusPanel::Signals,
         other => other,
     };
 
@@ -204,32 +213,50 @@ fn draw_panel_hierarchy(f: &mut Frame, area: Rect, state: &AppState) {
     let focused = state.focus == FocusPanel::Hierarchy;
     let ai_active = matches!(state.baton, ControlBaton::Ai { .. });
     let tab_labels = ["Hierarchy", "Signals", "Log Errors"];
-    let title = format!(
-        " [2] {} ",
-        tab_labels
-            .iter()
-            .enumerate()
-            .map(|(i, name)| if i == state.hierarchy_tab {
-                format!("[{name}]")
-            } else {
-                (*name).to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("─")
-    );
+    let vis_indices = state.visible_scope_indices();
+    let uvm_tag = if state.hide_uvm_scopes { " No-UVM" } else { "" };
+    let title = if !state.scope_filter.trim().is_empty() && state.hierarchy_tab == 0 {
+        let mode_short = match state.scope_filter_mode {
+            crate::state::ScopeFilterMode::All => "All",
+            crate::state::ScopeFilterMode::Instance => "Inst",
+            crate::state::ScopeFilterMode::Module => "Mod",
+        };
+        format!(
+            " [2] [Hier {mode_short}:\"{}\" {}/{}{uvm_tag}] ",
+            state.scope_filter.trim(),
+            vis_indices.len(),
+            state.scopes.len()
+        )
+    } else {
+        format!(
+            " [2] {}{uvm_tag} ",
+            tab_labels
+                .iter()
+                .enumerate()
+                .map(|(i, name)| if i == state.hierarchy_tab {
+                    format!("[{name}]")
+                } else {
+                    (*name).to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("─")
+        )
+    };
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_style(panel_border_style(focused, ai_active));
 
     if area.height <= 3 {
-        let summary = if let Some(s) = state.scopes.get(state.selected_scope_idx) {
+        let summary = if let Some(s) = state.visible_scope_at(state.selected_scope_idx) {
             format!(
                 "> {} ({} sig) • {} log err",
                 s.full_path,
                 s.signal_count,
                 state.simlog.errors().len()
             )
+        } else if !state.scope_filter.trim().is_empty() {
+            format!("0 scopes match '{}'", state.scope_filter.trim())
         } else {
             "No scopes".to_string()
         };
@@ -240,32 +267,61 @@ fn draw_panel_hierarchy(f: &mut Frame, area: Rect, state: &AppState) {
     let max_rows = area.height.saturating_sub(2) as usize;
     let items: Vec<ListItem> = match state.hierarchy_tab {
         0 => {
-            let start = scroll_window(state.selected_scope_idx, state.scopes.len(), max_rows);
-            state
-                .scopes
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(max_rows)
-                .map(|(i, s)| {
-                    let indent = "  ".repeat(s.depth);
-                    let marker = if i == state.selected_scope_idx { ">" } else { " " };
-                    let mod_suffix = state
-                        .scope_module_name(&s.full_path)
-                        .map(|m| format!(" : {m}"))
-                        .unwrap_or_default();
-                    let text = format!(
-                        "{marker}{indent}{}{mod_suffix} ({} sig)",
-                        s.name, s.signal_count
-                    );
-                    let style = if i == state.selected_scope_idx && focused {
-                        Style::default().fg(Color::Black).bg(Color::Green)
-                    } else {
-                        Style::default().fg(Color::White)
-                    };
-                    ListItem::new(text).style(style)
-                })
-                .collect()
+            if vis_indices.is_empty() {
+                vec![
+                    ListItem::new(format!(
+                        "No scopes match '{}' ('f' filter, 'c' clear, 'u' UVM toggle)",
+                        state.scope_filter.trim()
+                    ))
+                    .style(Style::default().fg(Color::DarkGray)),
+                ]
+            } else {
+                let filtering = !state.scope_filter.trim().is_empty();
+                let start = scroll_window(state.selected_scope_idx, vis_indices.len(), max_rows);
+                vis_indices
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(max_rows)
+                    .map(|(i, &real_idx)| {
+                        let s = &state.scopes[real_idx];
+                        let marker = if i == state.selected_scope_idx { ">" } else { " " };
+                        let mod_suffix = state
+                            .scope_module_name(&s.full_path)
+                            .map(|m| format!(" : {m}"))
+                            .unwrap_or_default();
+                        let text = if filtering {
+                            format!("{marker}{}{mod_suffix} ({} sig)", s.full_path, s.signal_count)
+                        } else {
+                            let indent = "  ".repeat(s.depth);
+                            let icon = if s.child_scope_count > 0 {
+                                if state.expanded_scopes.contains(&s.full_path) {
+                                    "▾ "
+                                } else {
+                                    "▸ "
+                                }
+                            } else {
+                                "  "
+                            };
+                            format!(
+                                "{marker}{indent}{icon}{}{mod_suffix} ({} sig)",
+                                s.name, s.signal_count
+                            )
+                        };
+                        let style = if i == state.selected_scope_idx && focused {
+                            Style::default().fg(Color::Black).bg(Color::Green)
+                        } else if !filtering
+                            && s.child_scope_count > 0
+                            && !state.expanded_scopes.contains(&s.full_path)
+                        {
+                            Style::default().fg(Color::Cyan)
+                        } else {
+                            Style::default().fg(Color::White)
+                        };
+                        ListItem::new(text).style(style)
+                    })
+                    .collect()
+            }
         }
         1 => {
             let start = scroll_window(
@@ -444,7 +500,7 @@ fn draw_panel_signals(f: &mut Frame, area: Rect, state: &mut AppState) {
         let empty_msg = if state.signals_tab == 1 {
             "No watched signals toggled at current T"
         } else {
-            "Press '/' to search & add signals"
+            "Empty — press '2' (Hierarchy) or '/' (Search) to add signals"
         };
         f.render_widget(
             Paragraph::new(empty_msg)
@@ -771,7 +827,14 @@ fn draw_waveform_view(f: &mut Frame, area: Rect, state: &mut AppState) {
     } else {
         "Follow:OFF"
     };
-    let mode_badge = if state.wave_compact { "Compact" } else { "Crisp" };
+    let use_kitty = state.kitty_graphics && matches!(state.modal, crate::state::ModalState::None);
+    let mode_badge = if use_kitty {
+        "Kitty Pixel"
+    } else if state.wave_compact {
+        "Compact"
+    } else {
+        "Crisp"
+    };
     let title = format!(
         " [0] Waveform: T={}  [{}..{}]  [{} | {}] ",
         state.wave.format_time(state.cursor_time),
@@ -788,6 +851,37 @@ fn draw_waveform_view(f: &mut Frame, area: Rect, state: &mut AppState) {
     f.render_widget(block, area);
 
     if inner.width < 30 || inner.height < 4 {
+        return;
+    }
+
+    if state.watched.is_empty() {
+        state.kitty_viewport = None;
+        let hint_lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  No signals watched (0 loaded — fast startup).",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("  • [2] Hierarchy: ", Style::default().fg(Color::Cyan)),
+                Span::raw("j/k navigate, 'f' filter instance/module, Enter open signals, Space add"),
+            ]),
+            Line::from(vec![
+                Span::styled("  • '/' Search:    ", Style::default().fg(Color::Cyan)),
+                Span::raw("fuzzy/regex search signals across the design"),
+            ]),
+            Line::from(vec![
+                Span::styled("  • ':' Command:   ", Style::default().fg(Color::Cyan)),
+                Span::raw("jump to time (1420ns) or value/condition (=0x8, rising, sig = 0x8)"),
+            ]),
+        ];
+        f.render_widget(
+            Paragraph::new(hint_lines).wrap(Wrap { trim: false }),
+            inner,
+        );
         return;
     }
 
@@ -809,6 +903,93 @@ fn draw_waveform_view(f: &mut Frame, area: Rect, state: &mut AppState) {
     } else {
         None
     };
+
+    if use_kitty {
+        // Render crisp native-font left gutter via Ratatui; Kitty Graphics blits pixel waveforms
+        // cleanly into `trace_rect` on the right (2 terminal rows per signal + 2-row time ruler).
+        let rows_per_sig: u16 = 2;
+        let max_sigs = ((inner.height.saturating_sub(2)) / rows_per_sig).max(1) as usize;
+        let watched_clone = state.watched.clone();
+        let start_sig = scroll_window(state.selected_signal_idx, watched_clone.len(), max_sigs);
+        let cursor_t = state.cursor_time;
+        let div_style = Style::default().fg(Color::DarkGray);
+
+        let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
+        lines.push(Line::from(vec![Span::styled(
+            format!("{:<w$}│", "Signal / Value @ T", w = gutter_w - 1),
+            Style::default().fg(Color::DarkGray),
+        )]));
+        lines.push(Line::from(vec![Span::styled(
+            format!("{}┼", "─".repeat(gutter_w - 1)),
+            Style::default().fg(Color::DarkGray),
+        )]));
+
+        for (idx, ws) in watched_clone.iter().enumerate().skip(start_sig).take(max_sigs) {
+            let is_sel = idx == state.selected_signal_idx;
+            let val_sample = state.wave.get_value_at(&ws.full_path, cursor_t, ws.radix).ok();
+            let (val_display, changed_at_t, val_x, val_z) = match val_sample {
+                Some(s) => {
+                    let txt = state
+                        .enum_label_for(&ws.full_path, &s.raw_bits)
+                        .map(|l| l.to_string())
+                        .unwrap_or(s.formatted);
+                    (txt, s.changed_at_time, s.has_x, s.has_z)
+                }
+                None => ("?".to_string(), false, false, false),
+            };
+            let sel_mark = if is_sel { ">" } else { " " };
+            let short_name = truncate_str(&ws.display_name, name_w - 1);
+            let short_val = truncate_str(&val_display, val_w);
+            let name_style = if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else if ws.pinned_by_ai {
+                Style::default().fg(Color::LightMagenta)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            let val_style = if val_x {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else if val_z {
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD)
+            } else if changed_at_t {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{sel_mark}{short_name:<w$} ", w = name_w - 1),
+                    name_style,
+                ),
+                Span::styled(format!("{short_val:>val_w$} "), val_style),
+                Span::styled("│", div_style),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:<w$} ", ws.radix.as_str(), w = gutter_w - 4),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled("│", div_style),
+            ]));
+        }
+
+        f.render_widget(Paragraph::new(lines), inner);
+        let trace_rect = Rect {
+            x: inner.x + gutter_w as u16,
+            y: inner.y,
+            width: trace_w as u16,
+            height: inner.height,
+        };
+        state.kitty_viewport = Some((trace_rect, start_sig, rows_per_sig));
+        return;
+    }
 
     let mut lines: Vec<Line> = Vec::new();
 
@@ -1407,18 +1588,30 @@ fn push_styled_cells(cells: &[StyledCell], out: &mut Vec<Span<'static>>) {
 }
 
 fn draw_rtl_pane(f: &mut Frame, area: Rect, state: &mut AppState) {
+    let focused = state.focus == FocusPanel::BottomPane;
+    let ai_active = matches!(state.baton, ControlBaton::Ai { .. });
     let target = state.resolve_rtl_target_for_selected();
 
     let (title, lines) = match target {
         Some((path, center_line)) => {
             let rel = state.rtl.display_path(&path);
-            let title = format!(" [RTL Source: {rel}:{center_line}] | Sim Log (press 'o') ");
             if let Some(hl_lines) = state.rtl.highlighted_lines(&path) {
+                let total_lines = hl_lines.len();
                 let visible = area.height.saturating_sub(2) as usize;
                 let half = visible / 2;
-                let start_idx = center_line.saturating_sub(1).saturating_sub(half);
-                let end_idx = (start_idx + visible).min(hl_lines.len());
-                let start_idx = end_idx.saturating_sub(visible);
+                let base_start = center_line.saturating_sub(1).saturating_sub(half) as isize;
+                let max_start = total_lines.saturating_sub(visible) as isize;
+                let clamped_start = (base_start + state.rtl_scroll_offset).clamp(0, max_start.max(0));
+                // Keep scroll offset clamped so pressing k/j doesn't accumulate past EOF/BOF
+                state.rtl_scroll_offset = clamped_start - base_start;
+                let start_idx = clamped_start as usize;
+                let end_idx = (start_idx + visible).min(total_lines);
+                let title = format!(
+                    " [6] [RTL Source: {rel}:{center_line}] ({}-{} / {}) | Sim Log ('o', J/K scroll) ",
+                    start_idx + 1,
+                    end_idx,
+                    total_lines
+                );
 
                 let rendered: Vec<Line> = (start_idx..end_idx)
                     .map(|idx| {
@@ -1447,16 +1640,18 @@ fn draw_rtl_pane(f: &mut Frame, area: Rect, state: &mut AppState) {
                 (title, rendered)
             } else {
                 (
-                    title,
+                    format!(" [6] [RTL Source: {rel}:{center_line}] | Sim Log ('o') "),
                     vec![Line::from("Unable to read RTL file")],
                 )
             }
         }
         None => (
-            " [RTL Source] | Sim Log (press 'o') ".to_string(),
+            " [6] [RTL Source] | Sim Log ('o') ".to_string(),
             vec![Line::from(Span::styled(
-                if state.rtl.is_empty() {
-                    "No RTL directory loaded. Pass --rtl-dir <path> to enable RTL source view."
+                if state.daidir.is_some() {
+                    "Connected to Verdi KDB, but no RTL driver/source matched selected signal."
+                } else if state.rtl.is_empty() {
+                    "No RTL directory loaded. Pass --rtl-dir <path> or --daidir <daidir>."
                 } else {
                     "No RTL driver match found for selected signal."
                 },
@@ -1468,21 +1663,19 @@ fn draw_rtl_pane(f: &mut Frame, area: Rect, state: &mut AppState) {
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_style(panel_border_style(focused, ai_active));
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_simlog_pane(f: &mut Frame, area: Rect, state: &AppState) {
-    let title = format!(
-        " RTL Source | [Sim Log @ {}] (press 'o') ",
-        state.wave.format_time(state.cursor_time)
-    );
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
-
-    if state.simlog.is_empty() {
+fn draw_simlog_pane(f: &mut Frame, area: Rect, state: &mut AppState) {
+    let focused = state.focus == FocusPanel::BottomPane;
+    let ai_active = matches!(state.baton, ControlBaton::Ai { .. });
+    let all_lines = state.simlog.lines();
+    if all_lines.is_empty() {
+        let block = Block::default()
+            .title(" [6] RTL Source | [Sim Log] ('o') ")
+            .borders(Borders::ALL)
+            .border_style(panel_border_style(focused, ai_active));
         f.render_widget(
             Paragraph::new("No simulation log loaded. Pass --log <path> to enable.")
                 .style(Style::default().fg(Color::DarkGray))
@@ -1493,9 +1686,34 @@ fn draw_simlog_pane(f: &mut Frame, area: Rect, state: &AppState) {
     }
 
     let visible = area.height.saturating_sub(2) as usize;
-    let slice = state.simlog.lines_around_time(state.cursor_time, visible);
-    let lines: Vec<Line> = slice
-        .into_iter()
+    let center = all_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.timestamp.map(|t| (i, t.abs_diff(state.cursor_time))))
+        .min_by_key(|(_, d)| *d)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let base_start = center.saturating_sub(visible / 2) as isize;
+    let max_start = all_lines.len().saturating_sub(visible) as isize;
+    let clamped_start = (base_start + state.simlog_scroll_offset).clamp(0, max_start.max(0));
+    state.simlog_scroll_offset = clamped_start - base_start;
+    let start_idx = clamped_start as usize;
+    let end_idx = (start_idx + visible).min(all_lines.len());
+
+    let title = format!(
+        " [6] RTL Source | [Sim Log @ {}] ({}-{} / {}) ('o', J/K scroll) ",
+        state.wave.format_time(state.cursor_time),
+        start_idx + 1,
+        end_idx,
+        all_lines.len()
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(panel_border_style(focused, ai_active));
+
+    let lines: Vec<Line> = all_lines[start_idx..end_idx]
+        .iter()
         .map(|entry| {
             let color = match entry.severity {
                 LogSeverity::Fatal | LogSeverity::Error => Color::Red,
@@ -1504,7 +1722,7 @@ fn draw_simlog_pane(f: &mut Frame, area: Rect, state: &AppState) {
             };
             Line::from(vec![
                 Span::styled(
-                    format!("{:>4} ", entry.line_no),
+                    format!("{:>5} ", entry.line_no),
                     Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled(&entry.text, Style::default().fg(color)),

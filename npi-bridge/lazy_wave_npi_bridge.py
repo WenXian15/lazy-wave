@@ -2,9 +2,10 @@
 """
 lazy-wave live Verdi NPI bridge (JSON-Lines IPC over stdin/stdout).
 
-Uses Synopsys Verdi's `pynpi` ($VERDI_HOME/share/NPI/python) to query a compiled
-`simv.daidir` (KDB) for exact elaborated module types, signal drivers/loads,
-enum type maps, and source file:line locations.
+Uses Synopsys Verdi's `pynpi` ($VERDI_HOME/share/NPI/python) — supporting
+`npisys`, `netlist`/`nl`, and `lang` across Verdi versions — to query a compiled
+`simv.daidir` (KDB) for elaborated module types, signal drivers/loads,
+enum type maps, and exact source file:line locations.
 
 All protocol responses are prefixed with `@@LW_NPI@@` so any Synopsys / FlexLM
 stdout chatter is cleanly ignored by lazy-wave.
@@ -12,6 +13,7 @@ stdout chatter is cleanly ignored by lazy-wave.
 
 import json
 import os
+import re
 import sys
 
 PREFIX = "@@LW_NPI@@"
@@ -55,6 +57,35 @@ def read_line_text(file_path, line_no):
     return ""
 
 
+def find_signal_in_file(file_path, base_name):
+    """Fallback scan inside the exact elaborated module file resolved by NPI."""
+    if not file_path or not base_name or not os.path.isfile(file_path):
+        return []
+    esc = re.escape(base_name)
+    re_assign = re.compile(rf"\bassign\s+{esc}\b")
+    re_nb = re.compile(rf"\b{esc}\s*(\[[^\]]*\])?\s*<=")
+    re_blk = re.compile(rf"\b{esc}\s*(\[[^\]]*\])?\s*=[^=]")
+    re_decl = re.compile(rf"\b(logic|reg|wire|input|output|inout|bit|int)\b[^;]*\b{esc}\b")
+
+    drivers = []
+    decls = []
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            for idx, raw in enumerate(f, start=1):
+                code = raw.split("//", 1)[0]
+                if re_assign.search(code):
+                    drivers.append({"file": file_path, "line": idx, "kind": "npi_file_assign", "text": raw.strip()})
+                elif re_nb.search(code):
+                    drivers.append({"file": file_path, "line": idx, "kind": "npi_file_nb", "text": raw.strip()})
+                elif re_blk.search(code) and "if" not in code and "while" not in code:
+                    drivers.append({"file": file_path, "line": idx, "kind": "npi_file_blk", "text": raw.strip()})
+                elif re_decl.search(code):
+                    decls.append({"file": file_path, "line": idx, "kind": "npi_file_decl", "text": raw.strip()})
+    except OSError:
+        return []
+    return (drivers + decls)[:12]
+
+
 def read_snippet(file_path, center_line, radius):
     try:
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
@@ -76,21 +107,21 @@ def read_snippet(file_path, center_line, radius):
 
 
 def extract_file_line(obj):
-    """Best-effort file & line extraction across Verdi pynpi versions."""
+    """Best-effort file & line extraction across Verdi pynpi (netlist/nl/lang) versions."""
     if obj is None:
         return None, None
-    for attr in ("file_line_no", "file_line", "def_file_line"):
+    for attr in ("file_line_no", "file_line", "def_file_line", "decl_file_line", "inst_file_line"):
         fn = getattr(obj, attr, None)
         if callable(fn):
             try:
                 res = fn()
-                if isinstance(res, (tuple, list)) and len(res) >= 2:
-                    return str(res[0] or ""), int(res[1] or 0)
+                if isinstance(res, (tuple, list)) and len(res) >= 2 and res[0]:
+                    return str(res[0]), max(1, int(res[1] or 1))
             except Exception:
                 pass
     file_name = None
     line_no = None
-    for attr in ("file_name", "def_file_name", "file"):
+    for attr in ("file_name", "def_file_name", "decl_file_name", "file", "full_file_name"):
         fn = getattr(obj, attr, None)
         if callable(fn):
             try:
@@ -100,7 +131,7 @@ def extract_file_line(obj):
                     break
             except Exception:
                 pass
-    for attr in ("line_no", "def_line_no", "line"):
+    for attr in ("line_no", "def_line_no", "decl_line_no", "line", "begin_line_no"):
         fn = getattr(obj, attr, None)
         if callable(fn):
             try:
@@ -110,10 +141,14 @@ def extract_file_line(obj):
                     break
             except Exception:
                 pass
-    return file_name, line_no
+    if file_name:
+        return file_name, max(1, line_no or 1)
+    return None, None
 
 
 def call_first(obj, names, *args):
+    if obj is None:
+        return None
     for name in names:
         fn = getattr(obj, name, None)
         if callable(fn):
@@ -137,17 +172,24 @@ class VerdiNpiSession:
             )
         self.npisys = npisys
         self.nl = None
+        self.lang = None
         for mod_name in ("netlist", "nl"):
             try:
-                mod = __import__("pynpi." + mod_name, fromlist=[mod_name])
-                self.nl = mod
+                self.nl = __import__("pynpi." + mod_name, fromlist=[mod_name])
                 break
             except Exception:
                 continue
-        if self.nl is None:
-            raise RuntimeError("Neither pynpi.netlist nor pynpi.nl could be imported")
+        for mod_name in ("lang", "hdl"):
+            try:
+                self.lang = __import__("pynpi." + mod_name, fromlist=[mod_name])
+                break
+            except Exception:
+                continue
+        if self.nl is None and self.lang is None:
+            raise RuntimeError("Could not import pynpi.netlist, pynpi.nl, or pynpi.lang")
         self.initialized = False
         self.daidir = None
+        self.scope_files = {}
 
     def open(self, daidir):
         if self.initialized:
@@ -161,11 +203,16 @@ class VerdiNpiSession:
             self.close()
             raise RuntimeError(f"npisys.load_design(-dbdir {daidir}) failed")
         self.daidir = daidir
+        self.scope_files = {}
 
         top_instances = []
         scope_modules = {}
 
-        tops = call_first(self.nl, ("top_inst_list", "top_list", "get_top_inst_list")) or []
+        tops = (
+            call_first(self.nl, ("top_inst_list", "top_list", "get_top_inst_list"))
+            or call_first(self.lang, ("top_inst_list", "top_list", "top_scope_list"))
+            or []
+        )
         for inst in tops:
             full = call_first(inst, ("full_name", "name"))
             if full:
@@ -183,10 +230,15 @@ class VerdiNpiSession:
         if inst is None or depth > max_depth or len(out_map) >= 4000:
             return
         full = call_first(inst, ("full_name", "name"))
-        def_name = call_first(inst, ("def_name", "module_name", "cell_name"))
-        if full and def_name:
-            out_map[str(full)] = str(def_name)
-        children = call_first(inst, ("inst_list", "child_inst_list", "sub_inst_list")) or []
+        def_name = call_first(inst, ("def_name", "module_name", "cell_name", "type_name"))
+        if full:
+            full_s = str(full)
+            if def_name:
+                out_map[full_s] = str(def_name)
+            fpath, lno = extract_file_line(inst)
+            if fpath:
+                self.scope_files[full_s] = (fpath, lno or 1)
+        children = call_first(inst, ("inst_list", "child_inst_list", "sub_inst_list", "scope_list")) or []
         for ch in children:
             self._walk_inst(ch, out_map, depth + 1, max_depth)
 
@@ -196,7 +248,29 @@ class VerdiNpiSession:
             ("sig_by_name", "get_sig", "net_by_name", "get_port", "handle_by_name"),
             sig_path,
         )
+        if sig is None and self.lang is not None:
+            sig = call_first(
+                self.lang,
+                ("handle_by_name", "sig_by_name", "hdl_by_name", "obj_by_name"),
+                sig_path,
+            )
         return sig
+
+    def _lookup_inst(self, scope_path):
+        if not scope_path:
+            return None
+        inst = call_first(
+            self.nl,
+            ("inst_by_name", "get_inst", "handle_by_name"),
+            scope_path,
+        )
+        if inst is None and self.lang is not None:
+            inst = call_first(
+                self.lang,
+                ("handle_by_name", "inst_by_name", "scope_by_name", "hdl_by_name"),
+                scope_path,
+            )
+        return inst
 
     def _collect_endpoints(self, sig_path, kind):
         sig = self._lookup_sig(sig_path)
@@ -205,9 +279,9 @@ class VerdiNpiSession:
 
         if sig is not None:
             method_names = (
-                ("driver_list", "active_driver_list", "drivers")
+                ("driver_list", "active_driver_list", "drivers", "get_drivers")
                 if kind == "driver"
-                else ("load_list", "loads")
+                else ("load_list", "loads", "get_loads")
             )
             items = call_first(sig, method_names) or []
             for item in items:
@@ -227,9 +301,9 @@ class VerdiNpiSession:
                         }
                     )
 
-            # Always include the elaborated declaration location as fallback/context
             fpath, lno = extract_file_line(sig)
             if fpath and lno and (fpath, lno) not in seen:
+                seen.add((fpath, lno))
                 matches.append(
                     {
                         "file": fpath,
@@ -238,6 +312,30 @@ class VerdiNpiSession:
                         "text": read_line_text(fpath, lno) or sig_path,
                     }
                 )
+
+        # Fallback: resolve the parent instance's elaborated .sv file via NPI and locate signal inside it
+        if not matches and "." in sig_path:
+            scope_path, leaf = sig_path.rsplit(".", 1)
+            base_name = leaf.split("[", 1)[0]
+            fpath, lno = self.scope_files.get(scope_path, (None, None))
+            if not fpath:
+                inst = self._lookup_inst(scope_path)
+                fpath, lno = extract_file_line(inst)
+                if fpath:
+                    self.scope_files[scope_path] = (fpath, lno or 1)
+            if fpath:
+                file_hits = find_signal_in_file(fpath, base_name)
+                if file_hits:
+                    matches.extend(file_hits)
+                else:
+                    matches.append(
+                        {
+                            "file": fpath,
+                            "line": lno or 1,
+                            "kind": "npi_instance_def",
+                            "text": read_line_text(fpath, lno or 1) or scope_path,
+                        }
+                    )
 
         return {"ok": True, "signal": sig_path, "matches": matches}
 

@@ -1,4 +1,5 @@
 pub mod fsdb;
+pub mod kitty;
 pub mod mcp;
 pub mod modal;
 pub mod npi;

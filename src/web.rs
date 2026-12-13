@@ -1,4 +1,4 @@
-use crate::state::{AppState, ControlBaton, TriggerEntry};
+use crate::state::{AppState, ControlBaton};
 use crate::wave::TransitionDir;
 use axum::{
     Json, Router,
@@ -25,6 +25,14 @@ struct StateQuery {
 struct ScopesQuery {
     parent: Option<String>,
     filter: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LogQuery {
+    mode: Option<String>, // "all" | "errors" | "around"
+    search: Option<String>,
+    offset: Option<usize>,
     limit: Option<usize>,
 }
 
@@ -109,8 +117,102 @@ pub fn build_web_router(state: Arc<RwLock<AppState>>) -> Router {
         .route("/", get(serve_index))
         .route("/api/state", get(get_state))
         .route("/api/scopes", get(get_scopes))
+        .route("/api/log", get(get_log))
         .route("/api/action", post(post_action))
         .with_state(state)
+}
+
+async fn get_log(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Query(q): Query<LogQuery>,
+) -> Json<Value> {
+    let st = state.read().await;
+    let mode = q.mode.as_deref().unwrap_or("all");
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
+    let search = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let total_lines = st.simlog.lines().len();
+    let total_errors = st.simlog.errors().len();
+
+    let (matched_total, slice_entries): (usize, Vec<Value>) = if let Some(pat) = search {
+        let hits = st.simlog.search(pat, offset.saturating_add(limit).max(1000));
+        let count = hits.len();
+        let page = hits
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|e| {
+                json!({
+                    "line_no": e.line_no,
+                    "timestamp": e.timestamp,
+                    "severity": e.severity.label(),
+                    "text": e.text,
+                })
+            })
+            .collect();
+        (count, page)
+    } else if mode == "errors" {
+        let errs = st.simlog.errors();
+        let count = errs.len();
+        let page = errs
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|e| {
+                json!({
+                    "line_no": e.line_no,
+                    "timestamp": e.timestamp,
+                    "severity": e.severity.label(),
+                    "text": e.text,
+                })
+            })
+            .collect();
+        (count, page)
+    } else if mode == "around" {
+        let lines = st.simlog.lines_around_time(st.cursor_time, limit.min(200));
+        let count = lines.len();
+        let page = lines
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "line_no": e.line_no,
+                    "timestamp": e.timestamp,
+                    "severity": e.severity.label(),
+                    "text": e.text,
+                })
+            })
+            .collect();
+        (count, page)
+    } else {
+        let all = st.simlog.lines();
+        let count = all.len();
+        let page = all
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|e| {
+                json!({
+                    "line_no": e.line_no,
+                    "timestamp": e.timestamp,
+                    "severity": e.severity.label(),
+                    "text": e.text,
+                })
+            })
+            .collect();
+        (count, page)
+    };
+
+    Json(json!({
+        "ok": true,
+        "mode": mode,
+        "offset": offset,
+        "limit": limit,
+        "total_lines": total_lines,
+        "total_errors": total_errors,
+        "matched_total": matched_total,
+        "lines": slice_entries,
+    }))
 }
 
 async fn serve_index() -> Html<&'static str> {
@@ -347,6 +449,8 @@ async fn get_state(
         "triggers": st.triggers,
         "rtl": rtl_json,
         "simlog": simlog_lines,
+        "simlog_total_lines": st.simlog.lines().len(),
+        "simlog_error_count": st.simlog.errors().len(),
     }))
 }
 
@@ -486,20 +590,17 @@ async fn post_action(
             Json(json!({ "ok": true, "signals": sigs }))
         }
         WebAction::FindCondition { expr } => {
-            match st.wave.find_condition(&expr, None, None, 50) {
-                Ok(matches) => {
-                    let intervals: Vec<(u64, u64)> =
-                        matches.iter().map(|m| (m.start_time, m.end_time)).collect();
-                    if let Some(&(t, _)) = intervals.first() {
-                        st.jump_time(t, None);
-                    }
-                    st.triggers.push(TriggerEntry {
-                        expr: expr.clone(),
-                        matches: intervals,
-                    });
-                    st.bump_revision();
-                    Json(json!({ "ok": true, "revision": st.revision, "count": matches.len(), "matches": matches }))
-                }
+            match st.execute_value_or_condition_search(&expr, 200) {
+                Ok(outcome) => Json(json!({
+                    "ok": true,
+                    "revision": st.revision,
+                    "expr": outcome.expr,
+                    "count": outcome.matches.len(),
+                    "matched_index": outcome.matched_index,
+                    "jumped_time": outcome.jumped_time,
+                    "status": outcome.status_line,
+                    "matches": outcome.matches,
+                })),
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
             }
         }

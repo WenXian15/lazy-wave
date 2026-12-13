@@ -291,7 +291,7 @@ impl WaveEngine {
     pub fn total_signal_count(&self) -> usize {
         match &self.backend {
             WaveBackend::Wellen(w) => w.all_vars.len(),
-            WaveBackend::Fsdb(f) => f.vars().len(),
+            WaveBackend::Fsdb(f) => f.var_count(),
         }
     }
 
@@ -382,12 +382,7 @@ impl WaveEngine {
                 }
                 out
             }
-            WaveBackend::Fsdb(f) => f
-                .vars()
-                .iter()
-                .filter(|v| v.scope == scope_path)
-                .map(fsdb_var_to_meta)
-                .collect(),
+            WaveBackend::Fsdb(f) => f.vars_in_scope(scope_path),
         }
     }
 
@@ -440,33 +435,97 @@ impl WaveEngine {
                 }
             }
             WaveBackend::Fsdb(f) => {
-                for v in f.vars() {
-                    let meta = fsdb_var_to_meta(v);
-                    if matches_filter(&meta) {
-                        results.push(meta);
-                        if results.len() >= limit {
-                            break;
-                        }
-                    }
-                }
+                return f.search_vars(pattern, scope, limit);
             }
         }
         results
     }
 
+    fn lookup_exact(&self, path: &str) -> Option<SignalMeta> {
+        match &self.backend {
+            WaveBackend::Wellen(w) => w.path_to_idx.get(path).map(|&idx| w.all_vars[idx].0.clone()),
+            WaveBackend::Fsdb(f) => f.lookup_exact_meta(path),
+        }
+    }
+
     pub fn resolve_signal(&self, query: &str) -> Result<SignalMeta> {
+        self.resolve_signal_with_preferred(query, &[])
+    }
+
+    /// Resolves a signal query, checking exact full path first, then `preferred_paths`
+    /// (typically selected signal first, then watched signals) before falling back to a
+    /// global suffix/leaf search across the whole design.
+    pub fn resolve_signal_with_preferred(
+        &self,
+        query: &str,
+        preferred_paths: &[String],
+    ) -> Result<SignalMeta> {
         let q = query.trim();
         let q_no_range = q.split('[').next().unwrap_or(q);
         let dot_suffix = format!(".{q_no_range}");
 
+        // 1. Exact full path match anywhere in the waveform
+        if let Some(meta) = self.lookup_exact(q).or_else(|| self.lookup_exact(q_no_range)) {
+            return Ok(meta);
+        }
+
+        // 2. Prefer selected signal & watched signals in the same scope, then unwatched signals
+        //    in the selected signal's scope, then remaining watched signals.
+        let sel_scope = preferred_paths
+            .first()
+            .and_then(|p| p.split('[').next().unwrap_or(p).rsplit_once('.'))
+            .map(|(sc, _)| sc);
+
+        let matches_pref = |pref: &str| -> Option<SignalMeta> {
+            let pref_trimmed = pref.trim();
+            let pref_no_range = pref_trimmed.split('[').next().unwrap_or(pref_trimmed);
+            let pref_leaf = pref_no_range.rsplit('.').next().unwrap_or(pref_no_range);
+            if pref_trimmed == q
+                || pref_no_range == q_no_range
+                || pref_no_range.ends_with(&dot_suffix)
+                || pref_leaf == q_no_range
+            {
+                self.lookup_exact(pref_trimmed)
+                    .or_else(|| self.lookup_exact(pref_no_range))
+            } else {
+                None
+            }
+        };
+
+        // 2a. Selected signal + watched signals in the selected signal's scope
+        for pref in preferred_paths {
+            let p_scope = pref
+                .trim()
+                .split('[')
+                .next()
+                .unwrap_or(pref)
+                .rsplit_once('.')
+                .map(|(sc, _)| sc);
+            if sel_scope.is_none() || p_scope == sel_scope {
+                if let Some(meta) = matches_pref(pref) {
+                    return Ok(meta);
+                }
+            }
+        }
+
+        // 2b. Sibling signal in the selected signal's scope (e.g. `wide_bus == ... && wr_ptr == 9`)
+        if let Some(sc) = sel_scope {
+            let sibling = format!("{sc}.{q_no_range}");
+            if let Some(meta) = self.lookup_exact(&sibling) {
+                return Ok(meta);
+            }
+        }
+
+        // 2c. Remaining watched signals in other scopes
+        for pref in preferred_paths {
+            if let Some(meta) = matches_pref(pref) {
+                return Ok(meta);
+            }
+        }
+
+        // 3. Global suffix/leaf match fallback (shortest full path wins)
         match &self.backend {
             WaveBackend::Wellen(w) => {
-                if let Some(&idx) = w.path_to_idx.get(q) {
-                    return Ok(w.all_vars[idx].0.clone());
-                }
-                if let Some(&idx) = w.path_to_idx.get(q_no_range) {
-                    return Ok(w.all_vars[idx].0.clone());
-                }
                 let mut suffix_matches: Vec<&SignalMeta> = w
                     .all_vars
                     .iter()
@@ -479,28 +538,32 @@ impl WaveEngine {
                 }
             }
             WaveBackend::Fsdb(f) => {
-                if let Some(&idx) = f.path_to_idx().get(q) {
-                    return Ok(fsdb_var_to_meta(&f.vars()[idx]));
-                }
-                if let Some(&idx) = f.path_to_idx().get(q_no_range) {
-                    return Ok(fsdb_var_to_meta(&f.vars()[idx]));
-                }
-                let mut suffix_matches: Vec<SignalMeta> = f
-                    .vars()
-                    .iter()
-                    .filter(|v| v.full_path.ends_with(&dot_suffix) || v.name == q_no_range)
-                    .map(fsdb_var_to_meta)
-                    .collect();
-                if !suffix_matches.is_empty() {
-                    suffix_matches.sort_by_key(|m| m.full_path.len());
-                    return Ok(suffix_matches.remove(0));
+                if let Some(meta) = f.resolve_suffix_meta(q_no_range, &dot_suffix) {
+                    return Ok(meta);
                 }
             }
         }
         Err(anyhow!("signal not found: '{query}'"))
     }
 
+    pub fn fsdb_load_request_count(&self) -> usize {
+        match &self.backend {
+            WaveBackend::Wellen(_) => 0,
+            WaveBackend::Fsdb(f) => f.load_request_count(),
+        }
+    }
+
     pub fn ensure_loaded(&mut self, query: &str) -> Result<SignalMeta> {
+        let (t_min, t_max) = self.time_range();
+        self.ensure_loaded_range(query, t_min, t_max)
+    }
+
+    pub fn ensure_loaded_range(
+        &mut self,
+        query: &str,
+        start_time: u64,
+        end_time: u64,
+    ) -> Result<SignalMeta> {
         let meta = self.resolve_signal(query)?;
         match &mut self.backend {
             WaveBackend::Wellen(w) => {
@@ -518,16 +581,35 @@ impl WaveEngine {
                 let id = meta
                     .fsdb_idcode
                     .ok_or_else(|| anyhow!("missing fsdb idcode for {}", meta.full_path))?;
-                f.load_idcodes(&[id])?;
+                f.load_idcodes_window(&[id], start_time, end_time, None)?;
             }
         }
         Ok(meta)
     }
 
     pub fn ensure_loaded_many(&mut self, queries: &[String]) -> Result<Vec<SignalMeta>> {
+        self.ensure_loaded_many_preferred(queries, &[])
+    }
+
+    pub fn ensure_loaded_many_preferred(
+        &mut self,
+        queries: &[String],
+        preferred_paths: &[String],
+    ) -> Result<Vec<SignalMeta>> {
+        let (t_min, t_max) = self.time_range();
+        self.ensure_loaded_many_range_preferred(queries, preferred_paths, t_min, t_max)
+    }
+
+    pub fn ensure_loaded_many_range_preferred(
+        &mut self,
+        queries: &[String],
+        preferred_paths: &[String],
+        start_time: u64,
+        end_time: u64,
+    ) -> Result<Vec<SignalMeta>> {
         let mut metas = Vec::with_capacity(queries.len());
         for q in queries {
-            metas.push(self.resolve_signal(q)?);
+            metas.push(self.resolve_signal_with_preferred(q, preferred_paths)?);
         }
         match &mut self.backend {
             WaveBackend::Wellen(w) => {
@@ -550,7 +632,7 @@ impl WaveEngine {
             WaveBackend::Fsdb(f) => {
                 let ids: Vec<u64> = metas.iter().filter_map(|m| m.fsdb_idcode).collect();
                 if !ids.is_empty() {
-                    f.load_idcodes(&ids)?;
+                    f.load_idcodes_window(&ids, start_time, end_time, None)?;
                 }
             }
         }
@@ -706,7 +788,7 @@ impl WaveEngine {
     }
 
     pub fn get_value_at(&mut self, query: &str, time: u64, radix: Radix) -> Result<ValueSample> {
-        let meta = self.ensure_loaded(query)?;
+        let meta = self.ensure_loaded_range(query, time, time)?;
         let (raw_bits, changed_at_time) = self.eval_bits_at_loaded(&meta, time);
         let (formatted, has_x, has_z) = format_bits(&raw_bits, meta.width, radix);
         Ok(ValueSample {
@@ -730,12 +812,12 @@ impl WaveEngine {
         radix: Radix,
     ) -> Result<Vec<ChangeEvent>> {
         let max_events = if max_events == 0 { 200 } else { max_events };
-        let metas = self.ensure_loaded_many(signals)?;
         let (start_time, end_time) = if start_time <= end_time {
             (start_time, end_time)
         } else {
             (end_time, start_time)
         };
+        let metas = self.ensure_loaded_many_range_preferred(signals, &[], start_time, end_time)?;
 
         let mut candidate_times = BTreeSet::new();
         for meta in &metas {
@@ -775,25 +857,17 @@ impl WaveEngine {
         direction: TransitionDir,
         match_value: Option<&str>,
     ) -> Result<Option<TransitionMatch>> {
-        let meta = self.ensure_loaded(signal_query)?;
+        let (_, t_max) = self.time_range();
+        let meta = match direction {
+            TransitionDir::Next => self.ensure_loaded_range(signal_query, from_time, t_max)?,
+            TransitionDir::Prev => {
+                self.ensure_loaded_range(signal_query, from_time.saturating_sub(1), from_time)?
+            }
+        };
         let changes = self.all_changes_collapsed(&meta);
         let matcher = match_value.map(|m| m.trim().to_ascii_lowercase());
-
         let matches_edge = |prev: Option<&str>, curr: &str| -> bool {
-            let Some(ref m) = matcher else {
-                return prev.is_none_or(|p| p != curr);
-            };
-            match m.as_str() {
-                "rising" | "posedge" | "rise" | "0->1" => {
-                    curr == "1" && prev.is_some_and(|p| p == "0")
-                }
-                "falling" | "negedge" | "fall" | "1->0" => {
-                    curr == "0" && prev.is_some_and(|p| p == "1")
-                }
-                "x" | "unknown" => curr.contains('x') || curr.contains('X'),
-                "z" | "highz" => curr.contains('z') || curr.contains('Z'),
-                other => compare_bits_to_literal(curr, other) == Some(std::cmp::Ordering::Equal),
-            }
+            matches_edge_spec(prev, curr, matcher.as_deref())
         };
 
         match direction {
@@ -847,9 +921,49 @@ impl WaveEngine {
         Ok(None)
     }
 
+    pub fn find_all_transitions(
+        &mut self,
+        signal_query: &str,
+        match_value: Option<&str>,
+        max_matches: usize,
+    ) -> Result<(SignalMeta, Vec<u64>)> {
+        let max_matches = if max_matches == 0 { 500 } else { max_matches };
+        let meta = self.ensure_loaded(signal_query)?;
+        let changes = self.all_changes_collapsed(&meta);
+        let matcher = match_value.map(|m| m.trim().to_ascii_lowercase());
+
+        let mut times = Vec::new();
+        for i in 0..changes.len() {
+            let (t, ref curr) = changes[i];
+            let prev = if i > 0 {
+                Some(changes[i - 1].1.as_str())
+            } else {
+                None
+            };
+            if matches_edge_spec(prev, curr, matcher.as_deref()) {
+                times.push(t);
+                if times.len() >= max_matches {
+                    break;
+                }
+            }
+        }
+        Ok((meta, times))
+    }
+
     pub fn find_condition(
         &mut self,
         expr_str: &str,
+        start_time: Option<u64>,
+        end_time: Option<u64>,
+        max_matches: usize,
+    ) -> Result<Vec<ConditionMatch>> {
+        self.find_condition_with_preferred(expr_str, &[], start_time, end_time, max_matches)
+    }
+
+    pub fn find_condition_with_preferred(
+        &mut self,
+        expr_str: &str,
+        preferred_paths: &[String],
         start_time: Option<u64>,
         end_time: Option<u64>,
         max_matches: usize,
@@ -862,20 +976,26 @@ impl WaveEngine {
             return Err(anyhow!("condition references no signals: '{expr_str}'"));
         }
 
-        let mut name_to_meta = HashMap::new();
-        let queries: Vec<String> = sig_names.iter().cloned().collect();
-        let metas = self.ensure_loaded_many(&queries)?;
-        for (q, meta) in queries.into_iter().zip(metas.into_iter()) {
-            name_to_meta.insert(q, meta);
-        }
-
         let (t_min, t_max) = self.time_range();
         let win_start = start_time.unwrap_or(t_min);
         let win_end = end_time.unwrap_or(t_max);
 
+        let mut name_to_meta = HashMap::new();
+        let queries: Vec<String> = sig_names.iter().cloned().collect();
+        let metas = self.ensure_loaded_many_range_preferred(
+            &queries,
+            preferred_paths,
+            win_start,
+            win_end,
+        )?;
+        for (q, meta) in queries.into_iter().zip(metas.into_iter()) {
+            let slice = extract_bit_slice(&q, &meta);
+            name_to_meta.insert(q, (meta, slice));
+        }
+
         let mut eval_times = BTreeSet::new();
         eval_times.insert(win_start);
-        for meta in name_to_meta.values() {
+        for (meta, _) in name_to_meta.values() {
             self.collect_change_times_in_range(meta, win_start, win_end, &mut eval_times);
         }
 
@@ -885,10 +1005,14 @@ impl WaveEngine {
         for t in eval_times {
             let mut raw_env: HashMap<String, String> = HashMap::new();
             let mut fmt_env: HashMap<String, String> = HashMap::new();
-            for (ident, meta) in &name_to_meta {
+            for (ident, (meta, slice)) in &name_to_meta {
                 let (bits, _) = self.eval_bits_at_loaded(meta, t);
+                let eval_bits = match slice {
+                    Some((s, e)) => slice_bits(&bits, meta.width as usize, *s, *e),
+                    None => bits.clone(),
+                };
                 let (fmt, _, _) = format_bits(&bits, meta.width, Radix::Hex);
-                raw_env.insert(ident.clone(), bits);
+                raw_env.insert(ident.clone(), eval_bits);
                 fmt_env.insert(meta.full_path.clone(), fmt);
             }
 
@@ -936,7 +1060,7 @@ impl WaveEngine {
         if cols == 0 {
             return Ok(Vec::new());
         }
-        let meta = self.ensure_loaded(query)?;
+        let meta = self.ensure_loaded_range(query, view_start, view_end)?;
         let span_t = view_end.saturating_sub(view_start).max(1);
         let mut col_vals: Vec<(String, bool)> = Vec::with_capacity(cols);
 
@@ -985,7 +1109,7 @@ impl WaveEngine {
         radix: Radix,
         max_segments: usize,
     ) -> Result<Vec<CanvasSegment>> {
-        let meta = self.ensure_loaded(query)?;
+        let meta = self.ensure_loaded_range(query, view_start, view_end)?;
         let view_end = view_end.max(view_start + 1);
         let max_segments = max_segments.max(64);
 
@@ -1174,18 +1298,6 @@ fn wellen_time_to_idx(time_table: &[u64], time: u64) -> Option<(TimeTableIdx, bo
     }
 }
 
-fn fsdb_var_to_meta(v: &crate::fsdb::FsdbVarEntry) -> SignalMeta {
-    SignalMeta {
-        full_path: v.full_path.clone(),
-        name: v.name.clone(),
-        display_name: v.display_name.clone(),
-        scope: v.scope.clone(),
-        width: v.width,
-        signal_ref: None,
-        fsdb_idcode: Some(v.idcode),
-    }
-}
-
 pub fn signal_value_to_bits(val: SignalValueRef<'_>, width: u32) -> String {
     let s = match val {
         SignalValueRef::BitVec(bv) => bv.bit_string(),
@@ -1310,53 +1422,235 @@ fn bits_to_hex(bits: &str) -> String {
     out
 }
 
-fn parse_numeric_literal(lit: &str) -> Option<u128> {
+fn matches_edge_spec(prev: Option<&str>, curr: &str, matcher: Option<&str>) -> bool {
+    let Some(m) = matcher else {
+        return prev.is_none_or(|p| p != curr);
+    };
+    match m {
+        "rising" | "posedge" | "rise" | "0->1" => curr == "1" && prev.is_some_and(|p| p == "0"),
+        "falling" | "negedge" | "fall" | "1->0" => curr == "0" && prev.is_some_and(|p| p == "1"),
+        "x" | "unknown" => curr.contains('x') || curr.contains('X'),
+        "z" | "highz" => curr.contains('z') || curr.contains('Z'),
+        other => compare_bits_to_literal(curr, other) == Some(std::cmp::Ordering::Equal),
+    }
+}
+
+fn parse_bracket_range(s: &str) -> Option<(usize, usize)> {
+    let start = s.find('[')?;
+    let end = s[start + 1..].find(']')? + start + 1;
+    let inner = s[start + 1..end].trim();
+    if let Some((a, b)) = inner.split_once(':') {
+        let hi = a.trim().parse::<usize>().ok()?;
+        let lo = b.trim().parse::<usize>().ok()?;
+        Some((hi, lo))
+    } else {
+        let idx = inner.parse::<usize>().ok()?;
+        Some((idx, idx))
+    }
+}
+
+/// Computes an MSB-first `(start, end)` character slice into a signal's bitstring when the
+/// condition identifier specifies `[msb:lsb]` or `[bit]`.
+fn extract_bit_slice(ident: &str, meta: &SignalMeta) -> Option<(usize, usize)> {
+    let (q_hi, q_lo) = parse_bracket_range(ident)?;
+    let width = meta.width.max(1) as usize;
+    let (bus_msb, bus_lsb) =
+        parse_bracket_range(&meta.display_name).unwrap_or((width.saturating_sub(1), 0));
+
+    let (start, end) = if bus_msb >= bus_lsb {
+        // Standard Verilog descending range [msb:lsb]: bit bus_msb is at char 0
+        let hi = q_hi.max(q_lo);
+        let lo = q_hi.min(q_lo);
+        if hi > bus_msb || lo < bus_lsb {
+            return None;
+        }
+        (bus_msb - hi, bus_msb - lo + 1)
+    } else {
+        // Ascending range [msb:lsb] where msb < lsb: bit bus_msb is at char 0
+        let lo = q_hi.min(q_lo);
+        let hi = q_hi.max(q_lo);
+        if lo < bus_msb || hi > bus_lsb {
+            return None;
+        }
+        (lo - bus_msb, hi - bus_msb + 1)
+    };
+    if start < end && end <= width {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn slice_bits(bits: &str, width: usize, start: usize, end: usize) -> String {
+    let w = width.max(1);
+    let normalized = if bits.len() < w {
+        let pad_ch = match bits.chars().next() {
+            Some('x' | 'X') => 'x',
+            Some('z' | 'Z') => 'z',
+            _ => '0',
+        };
+        format!("{}{bits}", pad_ch.to_string().repeat(w - bits.len()))
+    } else if bits.len() > w {
+        bits[bits.len() - w..].to_string()
+    } else {
+        bits.to_string()
+    };
+    normalized[start.min(normalized.len())..end.min(normalized.len())].to_string()
+}
+
+fn is_x_literal(lit: &str) -> bool {
     let s = lit.trim().to_ascii_lowercase().replace('_', "");
+    if matches!(s.as_str(), "x" | "'x" | "unknown") {
+        return true;
+    }
     if let Some(hex) = s.strip_prefix("0x") {
-        return u128::from_str_radix(hex, 16).ok();
+        return !hex.is_empty() && hex.chars().all(|c| c == 'x');
+    }
+    if let Some((_, rhs)) = s.split_once('\'')
+        && let Some(digits) = rhs.strip_prefix('h').or_else(|| rhs.strip_prefix('b'))
+    {
+        return !digits.is_empty() && digits.chars().all(|c| c == 'x');
+    }
+    false
+}
+
+fn is_z_literal(lit: &str) -> bool {
+    let s = lit.trim().to_ascii_lowercase().replace('_', "");
+    if matches!(s.as_str(), "z" | "'z" | "highz") {
+        return true;
+    }
+    if let Some(hex) = s.strip_prefix("0x") {
+        return !hex.is_empty() && hex.chars().all(|c| c == 'z');
+    }
+    if let Some((_, rhs)) = s.split_once('\'')
+        && let Some(digits) = rhs.strip_prefix('h').or_else(|| rhs.strip_prefix('b'))
+    {
+        return !digits.is_empty() && digits.chars().all(|c| c == 'z');
+    }
+    false
+}
+
+fn hex_str_to_bits(hex: &str) -> Option<String> {
+    if hex.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(hex.len() * 4);
+    for ch in hex.chars() {
+        let nibble = ch.to_digit(16)?;
+        out.push(if (nibble & 8) != 0 { '1' } else { '0' });
+        out.push(if (nibble & 4) != 0 { '1' } else { '0' });
+        out.push(if (nibble & 2) != 0 { '1' } else { '0' });
+        out.push(if (nibble & 1) != 0 { '1' } else { '0' });
+    }
+    Some(out)
+}
+
+fn dec_str_to_bits(dec: &str) -> Option<String> {
+    if dec.is_empty() || !dec.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if let Ok(v) = dec.parse::<u128>() {
+        return Some(format!("{v:b}"));
+    }
+    // Arbitrary-width decimal to binary for >128-bit buses
+    let mut digits: Vec<u8> = dec.bytes().map(|b| b - b'0').collect();
+    let mut bits_rev = Vec::new();
+    while !digits.is_empty() {
+        let mut carry = 0u16;
+        let mut next = Vec::with_capacity(digits.len());
+        for d in digits {
+            let cur = carry * 10 + d as u16;
+            let q = (cur / 2) as u8;
+            carry = cur % 2;
+            if !next.is_empty() || q != 0 {
+                next.push(q);
+            }
+        }
+        bits_rev.push(if carry == 1 { '1' } else { '0' });
+        digits = next;
+    }
+    if bits_rev.is_empty() {
+        Some("0".to_string())
+    } else {
+        bits_rev.reverse();
+        Some(bits_rev.into_iter().collect())
+    }
+}
+
+/// Parses hex (`0x...`, `N'h...`), binary (`0b...`, `N'b...`), or decimal (`N'd...`, `123`)
+/// numeric literals of arbitrary bit-width into an unsigned binary string.
+fn parse_literal_to_bits(lit: &str) -> Option<String> {
+    let s = lit.trim().to_ascii_lowercase().replace('_', "");
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x") {
+        return hex_str_to_bits(hex);
     }
     if let Some(bin) = s.strip_prefix("0b") {
-        return u128::from_str_radix(bin, 2).ok();
+        if !bin.is_empty() && bin.chars().all(|c| c == '0' || c == '1') {
+            return Some(bin.to_string());
+        }
+        return None;
     }
-    if let Some((_, rhs)) = s.split_once('\'') {
+    if let Some((width_part, rhs)) = s.split_once('\'') {
+        if !width_part.is_empty() && !width_part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
         if let Some(hex) = rhs.strip_prefix('h') {
-            return u128::from_str_radix(hex, 16).ok();
+            return hex_str_to_bits(hex);
         }
         if let Some(bin) = rhs.strip_prefix('b') {
-            return u128::from_str_radix(bin, 2).ok();
+            if !bin.is_empty() && bin.chars().all(|c| c == '0' || c == '1') {
+                return Some(bin.to_string());
+            }
+            return None;
         }
         if let Some(dec) = rhs.strip_prefix('d') {
-            return dec.parse::<u128>().ok();
+            return dec_str_to_bits(dec);
         }
+        return None;
     }
-    s.parse::<u128>().ok()
+    dec_str_to_bits(&s)
+}
+
+fn compare_unsigned_bitstrings(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_trim = a.trim_start_matches('0');
+    let b_trim = b.trim_start_matches('0');
+    a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim))
+}
+
+/// Returns true if `word` is a numeric or 4-state X/Z literal suitable for value search.
+pub fn is_condition_literal(word: &str) -> bool {
+    parse_literal_to_bits(word).is_some() || is_x_literal(word) || is_z_literal(word)
 }
 
 fn compare_bits_to_literal(bits: &str, literal: &str) -> Option<std::cmp::Ordering> {
     let b_lower = bits.to_ascii_lowercase();
-    let l_lower = literal.trim().to_ascii_lowercase().replace('_', "");
 
-    if matches!(l_lower.as_str(), "x" | "1'bx" | "'x") {
-        return if b_lower.contains('x') {
-            Some(std::cmp::Ordering::Equal)
+    if is_x_literal(literal) {
+        return Some(if b_lower.contains('x') {
+            std::cmp::Ordering::Equal
         } else {
-            None
-        };
+            std::cmp::Ordering::Less
+        });
     }
-    if matches!(l_lower.as_str(), "z" | "1'bz" | "'z") {
-        return if b_lower.contains('z') {
-            Some(std::cmp::Ordering::Equal)
+    if is_z_literal(literal) {
+        return Some(if b_lower.contains('z') {
+            std::cmp::Ordering::Equal
         } else {
-            None
-        };
+            std::cmp::Ordering::Less
+        });
     }
 
     if b_lower.contains('x') || b_lower.contains('z') {
         return None;
     }
-    let lhs = u128::from_str_radix(&b_lower, 2).ok()?;
-    let rhs = parse_numeric_literal(&l_lower)?;
-    Some(lhs.cmp(&rhs))
+    if !b_lower.chars().all(|c| c == '0' || c == '1') {
+        return None;
+    }
+    let rhs_bits = parse_literal_to_bits(literal)?;
+    Some(compare_unsigned_bitstrings(&b_lower, &rhs_bits))
 }
 
 // --- Condition expression parser & evaluator ---
@@ -1421,10 +1715,11 @@ impl CondExpr {
                 let Some(bits) = env.get(sig) else {
                     return false;
                 };
-                if bits.contains('x') || bits.contains('z') {
+                let b_lower = bits.to_ascii_lowercase();
+                if b_lower.contains('x') || b_lower.contains('z') {
                     return false;
                 }
-                u128::from_str_radix(bits, 2).is_ok_and(|v| v != 0)
+                b_lower.contains('1')
             }
             CondExpr::Compare { lhs, op, rhs } => eval_compare(lhs, *op, rhs, env),
         }
@@ -1444,17 +1739,22 @@ fn eval_compare(lhs: &Operand, op: CmpOp, rhs: &Operand, env: &HashMap<String, S
             let (Some(b1), Some(b2)) = (env.get(s1), env.get(s2)) else {
                 return false;
             };
-            if b1.contains('x') || b1.contains('z') || b2.contains('x') || b2.contains('z') {
+            let b1l = b1.to_ascii_lowercase();
+            let b2l = b2.to_ascii_lowercase();
+            if b1l.contains('x') || b1l.contains('z') || b2l.contains('x') || b2l.contains('z') {
                 return false;
             }
-            match (u128::from_str_radix(b1, 2), u128::from_str_radix(b2, 2)) {
-                (Ok(v1), Ok(v2)) => Some(v1.cmp(&v2)),
-                _ => None,
+            if b1l.chars().all(|c| c == '0' || c == '1')
+                && b2l.chars().all(|c| c == '0' || c == '1')
+            {
+                Some(compare_unsigned_bitstrings(&b1l, &b2l))
+            } else {
+                None
             }
         }
         (Operand::Literal(l1), Operand::Literal(l2)) => {
-            match (parse_numeric_literal(l1), parse_numeric_literal(l2)) {
-                (Some(v1), Some(v2)) => Some(v1.cmp(&v2)),
+            match (parse_literal_to_bits(l1), parse_literal_to_bits(l2)) {
+                (Some(v1), Some(v2)) => Some(compare_unsigned_bitstrings(&v1, &v2)),
                 _ => None,
             }
         }
@@ -1509,9 +1809,21 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                 tokens.push(Token::Or);
                 i += 2;
             }
+            '|' => {
+                tokens.push(Token::Or);
+                i += 1;
+            }
             '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
                 tokens.push(Token::And);
                 i += 2;
+            }
+            '&' => {
+                tokens.push(Token::And);
+                i += 1;
+            }
+            '!' if i + 2 < chars.len() && chars[i + 1] == '=' && chars[i + 2] == '=' => {
+                tokens.push(Token::Ne);
+                i += 3;
             }
             '!' if i + 1 < chars.len() && chars[i + 1] == '=' => {
                 tokens.push(Token::Ne);
@@ -1521,9 +1833,17 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                 tokens.push(Token::Not);
                 i += 1;
             }
+            '=' if i + 2 < chars.len() && chars[i + 1] == '=' && chars[i + 2] == '=' => {
+                tokens.push(Token::Eq);
+                i += 3;
+            }
             '=' if i + 1 < chars.len() && chars[i + 1] == '=' => {
                 tokens.push(Token::Eq);
                 i += 2;
+            }
+            '=' => {
+                tokens.push(Token::Eq);
+                i += 1;
             }
             '<' if i + 1 < chars.len() && chars[i + 1] == '=' => {
                 tokens.push(Token::Le);
@@ -1548,6 +1868,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                     && !matches!(chars[i], '(' | ')' | '|' | '&' | '!' | '=' | '<' | '>')
                 {
                     i += 1;
+                }
+                if i == start {
+                    return Err(anyhow!("unexpected character '{}' in condition", chars[i]));
                 }
                 let word: String = chars[start..i].iter().collect();
                 match word.to_ascii_lowercase().as_str() {
@@ -1646,10 +1969,7 @@ impl Parser {
 }
 
 fn classify_operand(word: String) -> Operand {
-    let lower = word.to_ascii_lowercase();
-    if parse_numeric_literal(&lower).is_some()
-        || matches!(lower.as_str(), "x" | "z" | "1'bx" | "1'bz" | "'x" | "'z")
-    {
+    if is_condition_literal(&word) {
         Operand::Literal(word)
     } else {
         Operand::Signal(word)

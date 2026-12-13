@@ -47,6 +47,10 @@ g++ -O2 -std=c++17 \
   -lnffr -lnsys -lz -ldl -lpthread \
   -o "${OUT_BIN}"
 
+if [[ -f "${ROOT_DIR}/lazy-wave" ]]; then
+  cp "${OUT_BIN}" "${ROOT_DIR}/lazy-wave-fsdb-bridge"
+  echo "Copied bridge next to ${ROOT_DIR}/lazy-wave"
+fi
 if [[ -d "${ROOT_DIR}/target/release" ]]; then
   cp "${OUT_BIN}" "${ROOT_DIR}/target/release/lazy-wave-fsdb-bridge"
   echo "Copied bridge next to target/release/lazy-wave"
