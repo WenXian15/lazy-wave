@@ -1,0 +1,4 @@
+/target
+__pycache__/
+*.pyc
+fsdb-bridge/lazy-wave-fsdb-bridge

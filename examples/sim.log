@@ -1,0 +1,9 @@
+UVM_INFO @ 0ns: reporter [RNTST] Running test axi_fifo_wraparound_test
+UVM_INFO @ 40ns: tb.u_dut.u_fifo [RESET] Reset deasserted, starting AXI write burst
+UVM_INFO @ 200ns: tb.u_dut.u_fifo [TXN] Write beat #0 data=0x0000A100 wr_ptr=0x1
+UVM_INFO @ 600ns: tb.u_dut.u_fifo [TXN] Write beat #3 data=0x0000A403 wr_ptr=0x4
+UVM_INFO @ 1200ns: tb.u_dut.u_fifo [TXN] Approaching FIFO wrap-around wr_ptr=0x7 rd_ptr=0x1
+UVM_WARNING @ 1420ns: tb.u_dut.u_fifo [HANDSHAKE_STALL] awvalid=1 but awready=0 (full=1 stuck after wr_ptr wrap to 0x8)
+UVM_ERROR @ 1480ns: tb.u_dut.u_fifo [X_PROP] Unknown X value detected on wdata[31:0] during stalled AXI handshake
+UVM_WARNING @ 1520ns: tb.u_dut.u_fifo [TRISTATE] High-Z state observed on rdata[31:0]
+UVM_FATAL @ 1580ns: tb.u_dut.u_fifo [TIMEOUT] AXI write channel deadlocked for 8 consecutive cycles; aborting simulation
